@@ -125,17 +125,17 @@ pub fn dashscope_request(
         })
         .cloned()
         .unwrap_or_default();
-    let context = if cfg.send_dictionary {
-        dashscope::context_from_terms(settings.dictionary.iter().map(|e| e.term.as_str()))
+    let terms = if cfg.send_dictionary {
+        settings.dictionary.iter().map(|e| e.term.clone()).collect()
     } else {
-        None
+        Vec::new()
     };
     dashscope::DashScopeAsrRequest {
         endpoint: cfg.endpoint.clone(),
         api_key,
         model: cfg.model.clone(),
         language: Some(cfg.language.clone()),
-        context,
+        terms,
     }
 }
 

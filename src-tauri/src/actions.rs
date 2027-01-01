@@ -260,6 +260,7 @@ pub(crate) async fn run_text_model(
             | "openrouter"
             | crate::settings::DEEPSEEK_PROVIDER_ID
             | crate::settings::DASHSCOPE_PROVIDER_ID
+            | crate::settings::SILICONFLOW_PROVIDER_ID
     );
 
     debug!(

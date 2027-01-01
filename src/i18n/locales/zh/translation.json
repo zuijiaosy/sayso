@@ -89,7 +89,9 @@
       "notSet": "未设置",
       "copied": "已复制到剪贴板",
       "loadMore": "加载更多",
-      "close": "关闭"
+      "close": "关闭",
+      "showKey": "显示密钥",
+      "hideKey": "隐藏密钥"
     },
     "shortcuts": {
       "dictate": {
@@ -225,7 +227,7 @@
         "model": "模型",
         "language": "识别语言",
         "languageAuto": "自动检测",
-        "sendDictionary": "把词典作为识别上下文",
+        "sendDictionary": "发送词典辅助识别",
         "sendDictionaryDesc": "词典中的标准写法会随音频一起发送。",
         "testOk": "连接成功（{{ms}} 毫秒）",
         "testFailed": "连接失败：{{error}}",
@@ -281,13 +283,8 @@
     },
     "dictionary": {
       "title": "词典",
-      "description": "专有名词和常见误识别。识别后按字面替换，并提示给文本模型；翻译时使用固定译法。",
+      "description": "你常说的专有名词。识别和整理时会优先采用这里的写法。",
       "term": "标准写法",
-      "aliases": "常见误识别",
-      "aliasesPlaceholder": "用逗号分隔",
-      "translation": "固定译法",
-      "note": "备注",
-      "more": "更多字段",
       "add": "添加词条",
       "empty": "还没有词条。添加你常说的产品名、人名或术语。",
       "search": "搜索词条",
@@ -295,7 +292,7 @@
       "export": "复制为文本",
       "copied": "已复制到剪贴板",
       "importTitle": "导入词典",
-      "importPlaceholder": "每行一条：\n标准写法 | 误识别1, 误识别2 | 固定译法 | 备注\n或：误识别 → 标准写法",
+      "importPlaceholder": "每行一个词，例如：\nCodex\n顺口说",
       "importMerge": "合并导入",
       "importReplace": "替换全部",
       "imported": "已导入 {{count}} 个词条"
@@ -372,7 +369,7 @@
       "import": "使用已有的模型文件夹",
       "importDesc": "已有 sherpa-onnx SenseVoice int8 模型时，可直接使用，无需下载。",
       "cloud": "使用云端识别",
-      "cloudDesc": "阶跃星辰、阿里云百炼或智谱 GLM，音频上传识别。稍后在「模型」中填写 API Key。",
+      "cloudDesc": "阿里云百炼、阶跃星辰或智谱 GLM，音频上传识别。稍后在「模型」中填写 API Key。",
       "finishing": "正在启用模型…"
     },
     "settings": {

@@ -1314,7 +1314,7 @@ export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
  */
 export type CloudAsrProvider = 
 /**
- * Alibaba Cloud Model Studio Qwen-ASR.
+ * Alibaba Cloud Model Studio Qwen-ASR. The default for new installs.
  */
 "dashscope" | 
 /**
@@ -1322,7 +1322,7 @@ export type CloudAsrProvider =
  */
 "glm" | 
 /**
- * StepFun (阶跃星辰) StepAudio ASR. The default for new installs.
+ * StepFun (阶跃星辰) StepAudio ASR.
  */
 "stepfun"
 export type CustomSounds = { start: boolean; stop: boolean }
@@ -1341,7 +1341,7 @@ endpoint: string; model: string;
  */
 language: string; 
 /**
- * Send dictionary terms as recognition context.
+ * Send dictionary terms as hotwords or recognition context.
  */
 send_dictionary: boolean }
 /**

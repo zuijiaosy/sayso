@@ -29,6 +29,7 @@ import {
   Notice,
   Page,
   Row,
+  SecretInput,
   Segmented,
   SelectInput,
   StatusPill,
@@ -302,10 +303,7 @@ const CloudApiKeyRow: React.FC<{
       description={description}
       stacked
     >
-      <TextInput
-        className="w-full"
-        type="password"
-        autoComplete="off"
+      <SecretInput
         value={apiKey}
         placeholder="sk-…"
         onChange={(e) => setApiKey(e.target.value)}
@@ -477,7 +475,7 @@ const HotwordVendorForm: React.FC<{
 const CloudAsrBody: React.FC = () => {
   const { t } = useTranslation();
   const { settings, refreshSettings } = useSettings();
-  const vendor: CloudAsrProvider = settings?.cloud_asr_provider ?? "stepfun";
+  const vendor: CloudAsrProvider = settings?.cloud_asr_provider ?? "dashscope";
   const [testing, setTesting] = useState(false);
 
   const test = async () => {
@@ -719,10 +717,9 @@ const TextModelBody: React.FC = () => {
             />
           </Row>
           <Row title={t("sayso.models.text.apiKey")} stacked>
-            <TextInput
-              className="w-full"
-              type="password"
-              autoComplete="off"
+            <SecretInput
+              // Start masked again when another provider's key is shown.
+              key={providerId}
               placeholder="sk-…"
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}

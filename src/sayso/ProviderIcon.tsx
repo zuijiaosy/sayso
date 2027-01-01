@@ -11,6 +11,7 @@ import groq from "@lobehub/icons-static-svg/icons/groq.svg?raw";
 import ollama from "@lobehub/icons-static-svg/icons/ollama.svg?raw";
 import openai from "@lobehub/icons-static-svg/icons/openai.svg?raw";
 import openrouter from "@lobehub/icons-static-svg/icons/openrouter.svg?raw";
+import siliconflow from "@lobehub/icons-static-svg/icons/siliconcloud.svg?raw";
 import stepfun from "@lobehub/icons-static-svg/icons/stepfun.svg?raw";
 import zai from "@lobehub/icons-static-svg/icons/zai.svg?raw";
 import zhipu from "@lobehub/icons-static-svg/icons/zhipu.svg?raw";
@@ -35,6 +36,7 @@ const ICONS: Record<string, string> = Object.fromEntries(
   Object.entries({
     deepseek,
     dashscope: bailian,
+    siliconflow,
     openai,
     zai,
     openrouter,

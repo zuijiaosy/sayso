@@ -1,25 +1,34 @@
 //! Alibaba Cloud Model Studio (Bailian / DashScope) Qwen-ASR, synchronous API.
 //!
 //! `POST {endpoint}/api/v1/services/aigc/multimodal-generation/generation`
-//! with the recording as a base64 WAV data URL. The system message carries
-//! recognition context (dictionary terms). Docs:
-//! https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference
+//! with the recording as a base64 WAV data URL. Two model families share this
+//! endpoint but not the request or response shape:
+//!
+//! - Qwen-Audio-ASR (`qwen-audio-4-asr`, `qwen-audio-3.1-asr-flash`, ...) takes
+//!   dictionary terms as weighted hotwords.
+//!   https://help.aliyun.com/zh/model-studio/qwen-audio-asr-http-api
+//! - Qwen3-ASR (`qwen3-asr-flash`) takes them as context in a system message.
+//!   https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference
 
-use super::{encode_wav, split_for_upload, usage_from_value, AsrError, Recognized};
+use super::{dedup_terms, encode_wav, split_for_upload, usage_from_value, AsrError, Recognized};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::time::Duration;
 
 pub const PROVIDER_ID: &str = "dashscope";
 pub const DEFAULT_ENDPOINT: &str = "https://dashscope.aliyuncs.com";
-pub const DEFAULT_MODEL: &str = "qwen3-asr-flash";
+pub const DEFAULT_MODEL: &str = "qwen-audio-4-asr";
 const GENERATION_PATH: &str = "/api/v1/services/aigc/multimodal-generation/generation";
 /// The service limits the base64 payload to 10 MB. 180 s of 16 kHz / 16-bit
 /// mono WAV is ~5.8 MB raw, ~7.7 MB base64, which leaves headroom.
 pub const MAX_CHUNK_SECS: f32 = 180.0;
 pub const MAX_BASE64_BYTES: usize = 10 * 1024 * 1024;
-/// Upper bound on context text sent with each request.
+/// Upper bound on context text sent with each Qwen3-ASR request.
 pub const CONTEXT_BUDGET_CHARS: usize = 600;
+/// Most hotwords Qwen-Audio-ASR accepts in one request.
+pub const MAX_HOTWORDS: usize = 2000;
+/// Hotword weight, 1 (weak) to 5 (strong). The docs suggest starting at 4.
+const HOTWORD_WEIGHT: u8 = 4;
 
 #[derive(Debug, Clone)]
 pub struct DashScopeAsrRequest {
@@ -28,7 +37,17 @@ pub struct DashScopeAsrRequest {
     pub model: String,
     /// `None` lets the model detect the language.
     pub language: Option<String>,
-    pub context: Option<String>,
+    /// Dictionary terms, sent in whichever form the model takes.
+    pub terms: Vec<String>,
+}
+
+/// Whether `model` is from the versioned Qwen-Audio-ASR family
+/// (`qwen-audio-4-asr`) rather than Qwen3-ASR (`qwen3-asr-flash`).
+fn is_qwen_audio_asr(model: &str) -> bool {
+    model
+        .trim()
+        .strip_prefix("qwen-audio-")
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 pub fn generation_url(endpoint: &str) -> String {
@@ -57,9 +76,75 @@ pub fn context_from_terms<'a>(terms: impl IntoIterator<Item = &'a str>) -> Optio
     (count > 0).then_some(out)
 }
 
+/// Whether the service accepts `term` as a hotword: at most 15 characters when
+/// it has any non-ASCII ones, otherwise at most 7 space-separated words.
+fn is_valid_hotword(term: &str) -> bool {
+    if term.is_ascii() {
+        term.split_whitespace().count() <= 7
+    } else {
+        term.chars().count() <= 15
+    }
+}
+
+/// Dictionary terms as a `{term: weight}` hotword map. Terms the service would
+/// not accept are left out.
+pub fn vocabulary_from_terms<'a>(
+    terms: impl IntoIterator<Item = &'a str>,
+) -> serde_json::Map<String, Value> {
+    let valid = terms
+        .into_iter()
+        .map(str::trim)
+        .filter(|t| is_valid_hotword(t));
+    dedup_terms(valid, MAX_HOTWORDS)
+        .into_iter()
+        .map(|term| (term, json!(HOTWORD_WEIGHT)))
+        .collect()
+}
+
 pub fn build_request_body(req: &DashScopeAsrRequest, wav_base64: &str) -> Value {
+    if is_qwen_audio_asr(&req.model) {
+        build_qwen_audio_body(req, wav_base64)
+    } else {
+        build_qwen3_body(req, wav_base64)
+    }
+}
+
+fn build_qwen_audio_body(req: &DashScopeAsrRequest, wav_base64: &str) -> Value {
+    let mut parameters = json!({
+        "format": "wav",
+        "sample_rate": super::SAMPLE_RATE.to_string(),
+    });
+    match req.language.as_deref() {
+        None | Some("" | "auto") => {}
+        // Cantonese is a dialect of `zh` here, and dialects are rewritten as
+        // Mandarin unless told otherwise.
+        Some("yue") => {
+            parameters["language_hints"] = json!(["zh"]);
+            parameters["keep_dialect"] = json!(true);
+        }
+        Some(language) => parameters["language_hints"] = json!([language]),
+    }
+    let vocabulary = vocabulary_from_terms(req.terms.iter().map(String::as_str));
+    if !vocabulary.is_empty() {
+        parameters["vocabulary"] = Value::Object(vocabulary);
+    }
+
+    json!({
+        "model": req.model,
+        "input": { "messages": [{
+            "role": "user",
+            "content": [{
+                "type": "input_audio",
+                "input_audio": { "data": format!("data:audio/wav;base64,{wav_base64}") }
+            }]
+        }] },
+        "parameters": parameters
+    })
+}
+
+fn build_qwen3_body(req: &DashScopeAsrRequest, wav_base64: &str) -> Value {
     let mut messages = Vec::new();
-    if let Some(context) = req.context.as_deref().filter(|c| !c.trim().is_empty()) {
+    if let Some(context) = context_from_terms(req.terms.iter().map(String::as_str)) {
         messages.push(json!({ "role": "system", "content": [{ "text": context }] }));
     }
     messages.push(json!({
@@ -114,6 +199,19 @@ pub fn parse_response(status: u16, body: &str) -> Result<Recognized, AsrError> {
             status,
             code: error_code,
             message,
+        });
+    }
+
+    // `qwen-audio-4-asr` puts the transcript at the top level, the 3.x models
+    // of that family under `output`, and Qwen3-ASR in a chat-style message.
+    if let Some(text) = value
+        .get("text")
+        .or_else(|| value.pointer("/output/text"))
+        .and_then(Value::as_str)
+    {
+        return Ok(Recognized {
+            text: text.trim().to_string(),
+            usage: usage_from_value(&value),
         });
     }
 
@@ -207,7 +305,14 @@ mod tests {
             api_key: "sk-test".into(),
             model: DEFAULT_MODEL.into(),
             language: Some("zh".into()),
-            context: Some("以下是可能出现的专有名词：Codex".into()),
+            terms: vec!["Codex".into()],
+        }
+    }
+
+    fn qwen3_request() -> DashScopeAsrRequest {
+        DashScopeAsrRequest {
+            model: "qwen3-asr-flash".into(),
+            ..request()
         }
     }
 
@@ -226,13 +331,99 @@ mod tests {
     }
 
     #[test]
-    fn body_matches_documented_shape() {
-        let body = build_request_body(&request(), "QUJD");
+    fn qwen_audio_body_matches_documented_shape() {
+        assert_eq!(
+            build_request_body(&request(), "QUJD"),
+            json!({
+                "model": "qwen-audio-4-asr",
+                "input": { "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "input_audio",
+                        "input_audio": { "data": "data:audio/wav;base64,QUJD" }
+                    }]
+                }] },
+                "parameters": {
+                    "format": "wav",
+                    "sample_rate": "16000",
+                    "language_hints": ["zh"],
+                    "vocabulary": { "Codex": 4 }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn qwen_audio_omits_auto_language_and_empty_dictionary() {
+        let mut req = request();
+        req.language = Some("auto".into());
+        req.terms.clear();
+        assert_eq!(
+            build_request_body(&req, "QUJD")["parameters"],
+            json!({ "format": "wav", "sample_rate": "16000" })
+        );
+    }
+
+    #[test]
+    fn qwen_audio_keeps_cantonese_as_spoken() {
+        let mut req = request();
+        req.language = Some("yue".into());
+        let body = build_request_body(&req, "QUJD");
+        assert_eq!(body["parameters"]["language_hints"], json!(["zh"]));
+        assert_eq!(body["parameters"]["keep_dialect"], true);
+    }
+
+    #[test]
+    fn model_name_selects_the_family() {
+        for model in [
+            "qwen-audio-4-asr",
+            "qwen-audio-3.1-asr-flash",
+            " qwen-audio-4-asr ",
+        ] {
+            assert!(is_qwen_audio_asr(model), "{model}");
+        }
+        for model in ["qwen3-asr-flash", "qwen-audio-asr", "qwen-audio-"] {
+            assert!(!is_qwen_audio_asr(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn vocabulary_skips_terms_the_service_rejects() {
+        let vocabulary = vocabulary_from_terms([
+            " 祺元 ",
+            "祺元",
+            "",
+            "Фенибут Белфарм",
+            "Клофелин Белмедпрепараты",
+            "Human immunodeficiency virus type 1",
+            "The effect of temperature variations on enzyme activity",
+        ]);
+        let mut words: Vec<&str> = vocabulary.keys().map(String::as_str).collect();
+        words.sort_unstable();
+        assert_eq!(
+            words,
+            [
+                "Human immunodeficiency virus type 1",
+                "Фенибут Белфарм",
+                "祺元"
+            ]
+        );
+
+        let many: Vec<String> = (0..MAX_HOTWORDS + 5).map(|i| format!("术语{i}")).collect();
+        assert_eq!(
+            vocabulary_from_terms(many.iter().map(String::as_str)).len(),
+            MAX_HOTWORDS
+        );
+    }
+
+    #[test]
+    fn qwen3_body_matches_documented_shape() {
+        let body = build_request_body(&qwen3_request(), "QUJD");
         assert_eq!(body["model"], "qwen3-asr-flash");
         assert_eq!(body["input"]["messages"][0]["role"], "system");
         assert_eq!(
             body["input"]["messages"][0]["content"][0]["text"],
-            "以下是可能出现的专有名词：Codex"
+            "以下是可能出现的专有名词，识别时请优先使用这些写法：Codex"
         );
         assert_eq!(body["input"]["messages"][1]["role"], "user");
         assert_eq!(
@@ -244,10 +435,10 @@ mod tests {
     }
 
     #[test]
-    fn auto_language_and_empty_context_are_omitted() {
-        let mut req = request();
+    fn qwen3_omits_auto_language_and_empty_context() {
+        let mut req = qwen3_request();
         req.language = Some("auto".into());
-        req.context = None;
+        req.terms.clear();
         let body = build_request_body(&req, "QUJD");
         assert_eq!(body["input"]["messages"].as_array().unwrap().len(), 1);
         assert!(body["parameters"]["asr_options"].get("language").is_none());
@@ -261,6 +452,23 @@ mod tests {
         assert_eq!(parsed.usage, None);
         let empty = r#"{"output":{"choices":[{"message":{"content":[]}}]}}"#;
         assert_eq!(parse_response(200, empty).unwrap().text, "");
+    }
+
+    #[test]
+    fn parses_text_from_qwen_audio_responses() {
+        let v4 = r#"{"sentence":{"sentence_id":1,"text":"你好。","sentence_end":true},"text":"你好。世界。","usage":{"duration":6,"input_tokens":22,"output_tokens":0,"total_tokens":22}}"#;
+        let parsed = parse_response(200, v4).unwrap();
+        assert_eq!(parsed.text, "你好。世界。");
+        assert_eq!(
+            parsed.usage,
+            Some(crate::trace::TokenUsage {
+                input: 22,
+                output: 0
+            })
+        );
+        let v3 = r#"{"output":{"sentence":{"text":"世界。"},"text":"你好。世界。"},"usage":{"duration":6,"input_tokens":78,"output_tokens":31},"request_id":"x"}"#;
+        assert_eq!(parse_response(200, v3).unwrap().text, "你好。世界。");
+        assert_eq!(parse_response(200, r#"{"text":""}"#).unwrap().text, "");
     }
 
     #[test]

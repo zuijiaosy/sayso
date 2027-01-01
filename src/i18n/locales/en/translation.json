@@ -89,7 +89,9 @@
       "notSet": "Not set",
       "copied": "Copied to clipboard",
       "loadMore": "Load more",
-      "close": "Close"
+      "close": "Close",
+      "showKey": "Show key",
+      "hideKey": "Hide key"
     },
     "shortcuts": {
       "dictate": {
@@ -225,7 +227,7 @@
         "model": "Model",
         "language": "Language",
         "languageAuto": "Detect automatically",
-        "sendDictionary": "Send dictionary as context",
+        "sendDictionary": "Send dictionary to aid recognition",
         "sendDictionaryDesc": "Dictionary terms are sent along with the audio.",
         "testOk": "Connected ({{ms}} ms)",
         "testFailed": "Connection failed: {{error}}",
@@ -281,13 +283,8 @@
     },
     "dictionary": {
       "title": "Dictionary",
-      "description": "Names and terms, plus how they tend to be misheard. Misheard forms are replaced literally and the terms are passed to the text model; translation uses the fixed translations.",
+      "description": "Names and terms you say often. Recognition and cleanup prefer the spellings listed here.",
       "term": "Term",
-      "aliases": "Misheard as",
-      "aliasesPlaceholder": "Comma separated",
-      "translation": "Fixed translation",
-      "note": "Note",
-      "more": "More fields",
       "add": "Add entry",
       "empty": "No entries yet. Add product names, people or jargon you say often.",
       "search": "Search entries",
@@ -295,7 +292,7 @@
       "export": "Copy as text",
       "copied": "Copied to clipboard",
       "importTitle": "Import dictionary",
-      "importPlaceholder": "One entry per line:\nterm | misheard 1, misheard 2 | translation | note\nor: misheard → term",
+      "importPlaceholder": "One term per line, for example:\nCodex\nSayso",
       "importMerge": "Merge",
       "importReplace": "Replace all",
       "imported": "Imported {{count}} entries"
@@ -372,7 +369,7 @@
       "import": "Use an existing model folder",
       "importDesc": "If you already have the sherpa-onnx SenseVoice int8 model, use it instead of downloading.",
       "cloud": "Use cloud recognition",
-      "cloudDesc": "StepFun, Alibaba Cloud or Zhipu GLM; audio is uploaded. Add the API key later under Models.",
+      "cloudDesc": "Alibaba Cloud, StepFun or Zhipu GLM; audio is uploaded. Add the API key later under Models.",
       "finishing": "Enabling the model…"
     },
     "settings": {

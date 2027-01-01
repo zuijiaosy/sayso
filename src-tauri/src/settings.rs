@@ -278,12 +278,12 @@ pub enum AsrProviderKind {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CloudAsrProvider {
-    /// Alibaba Cloud Model Studio Qwen-ASR.
+    /// Alibaba Cloud Model Studio Qwen-ASR. The default for new installs.
+    #[default]
     Dashscope,
     /// Zhipu BigModel GLM-ASR.
     Glm,
-    /// StepFun (阶跃星辰) StepAudio ASR. The default for new installs.
-    #[default]
+    /// StepFun (阶跃星辰) StepAudio ASR.
     Stepfun,
 }
 
@@ -339,7 +339,7 @@ pub struct DashScopeAsrSettings {
     pub model: String,
     /// Language code (`zh`, `en`, ...) or `auto`.
     pub language: String,
-    /// Send dictionary terms as recognition context.
+    /// Send dictionary terms as hotwords or recognition context.
     pub send_dictionary: bool,
 }
 
@@ -811,6 +811,7 @@ fn default_show_tray_icon() -> bool {
 
 pub const DEEPSEEK_PROVIDER_ID: &str = "deepseek";
 pub const DASHSCOPE_PROVIDER_ID: &str = "dashscope";
+pub const SILICONFLOW_PROVIDER_ID: &str = "siliconflow";
 
 fn default_post_process_provider_id() -> String {
     DEEPSEEK_PROVIDER_ID.to_string()
@@ -830,6 +831,15 @@ fn default_post_process_providers() -> Vec<PostProcessProvider> {
             id: DASHSCOPE_PROVIDER_ID.to_string(),
             label: "阿里云百炼 (DashScope)".to_string(),
             base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string(),
+            allow_base_url_edit: true,
+            models_endpoint: Some("/models".to_string()),
+            supports_structured_output: false,
+        },
+        PostProcessProvider {
+            id: SILICONFLOW_PROVIDER_ID.to_string(),
+            label: "硅基流动 (SiliconFlow)".to_string(),
+            // Editable: international accounts use api.siliconflow.com.
+            base_url: "https://api.siliconflow.cn/v1".to_string(),
             allow_base_url_edit: true,
             models_endpoint: Some("/models".to_string()),
             supports_structured_output: false,
@@ -938,6 +948,9 @@ fn default_model_for_provider(provider_id: &str) -> String {
     if provider_id == DEEPSEEK_PROVIDER_ID {
         return "deepseek-flash".to_string();
     }
+    if provider_id == SILICONFLOW_PROVIDER_ID {
+        return "deepseek-ai/DeepSeek-V4-Flash".to_string();
+    }
     String::new()
 }
 
@@ -987,7 +1000,7 @@ fn default_typing_tool() -> TypingTool {
 
 fn ensure_post_process_defaults(settings: &mut AppSettings) -> bool {
     let mut changed = false;
-    for provider in default_post_process_providers() {
+    for (index, provider) in default_post_process_providers().into_iter().enumerate() {
         // Use match to do a single lookup - either sync existing or add new
         match settings
             .post_process_providers
@@ -1008,8 +1021,12 @@ fn ensure_post_process_defaults(settings: &mut AppSettings) -> bool {
                 }
             }
             None => {
-                // Provider doesn't exist, add it
-                settings.post_process_providers.push(provider.clone());
+                // Provider doesn't exist, add it where a fresh install has it
+                // (Custom stays last).
+                let index = index.min(settings.post_process_providers.len());
+                settings
+                    .post_process_providers
+                    .insert(index, provider.clone());
                 changed = true;
             }
         }
@@ -1382,10 +1399,10 @@ fn apply_settings_migrations(
     }
 
     // `cloud_asr_provider` did not exist before GLM was added; back then picking
-    // cloud recognition always meant DashScope. New installs now default to
-    // StepFun, so pin users who were already on cloud to DashScope rather than
-    // silently moving them to a vendor they have no API key for. Users who were
-    // on the local engine are left alone and get the new default if they switch.
+    // cloud recognition always meant DashScope. Pin users who were already on
+    // cloud to it, whatever the current default is, rather than silently moving
+    // them to a vendor they have no API key for. Users who were on the local
+    // engine are left alone and get the current default if they switch.
     if settings_value.get("cloud_asr_provider").is_none()
         && settings.asr_provider == AsrProviderKind::Cloud
     {
@@ -1862,6 +1879,32 @@ mod tests {
     }
 
     #[test]
+    fn siliconflow_is_added_to_existing_stores_in_preset_order() {
+        let mut settings = get_default_settings();
+        let ids = |s: &AppSettings| -> Vec<String> {
+            s.post_process_providers
+                .iter()
+                .map(|p| p.id.clone())
+                .collect()
+        };
+        let fresh = ids(&settings);
+        settings
+            .post_process_providers
+            .retain(|p| p.id != SILICONFLOW_PROVIDER_ID);
+        settings.post_process_models.remove(SILICONFLOW_PROVIDER_ID);
+
+        assert!(ensure_post_process_defaults(&mut settings));
+        assert_eq!(ids(&settings), fresh);
+        assert_eq!(fresh.last().map(String::as_str), Some("custom"));
+        assert_eq!(
+            settings.post_process_models[SILICONFLOW_PROVIDER_ID],
+            "deepseek-ai/DeepSeek-V4-Flash"
+        );
+        assert_eq!(settings.post_process_provider_id, DEEPSEEK_PROVIDER_ID);
+        assert!(!ensure_post_process_defaults(&mut settings));
+    }
+
+    #[test]
     fn legacy_dashscope_asr_provider_loads_as_cloud_bailian() {
         let raw = serde_json::json!({ "asr_provider": "dashscope" });
         let mut settings: AppSettings = serde_json::from_value(raw.clone()).unwrap();
@@ -1869,8 +1912,8 @@ mod tests {
         assert_eq!(settings.glm_asr.model, "glm-asr-2512");
         assert_eq!(settings.stepfun_asr.model, "stepaudio-2.5-asr");
         assert_eq!(settings.stepfun_asr.endpoint, "https://api.stepfun.com/v1");
-        // The vendor only survives through the migration: a store this old
-        // predates `cloud_asr_provider`, and the raw default is now StepFun.
+        // A store this old predates `cloud_asr_provider`; the migration pins it
+        // so the vendor does not depend on the current default.
         assert!(apply_settings_migrations(&mut settings, &raw));
         assert_eq!(settings.cloud_asr_provider, CloudAsrProvider::Dashscope);
         let json = serde_json::to_value(&settings).unwrap();
@@ -1878,11 +1921,23 @@ mod tests {
     }
 
     #[test]
-    fn fresh_install_defaults_to_stepfun_cloud_vendor() {
-        assert_eq!(
-            get_default_settings().cloud_asr_provider,
-            CloudAsrProvider::Stepfun
-        );
+    fn fresh_install_defaults_to_qwen_audio_4_on_dashscope() {
+        let settings = get_default_settings();
+        assert_eq!(settings.cloud_asr_provider, CloudAsrProvider::Dashscope);
+        assert_eq!(settings.dashscope_asr.model, "qwen-audio-4-asr");
+    }
+
+    #[test]
+    fn stored_cloud_vendor_and_model_survive_the_new_defaults() {
+        let raw = serde_json::json!({
+            "asr_provider": "cloud",
+            "cloud_asr_provider": "stepfun",
+            "dashscope_asr": { "model": "qwen3-asr-flash" },
+        });
+        let mut settings: AppSettings = serde_json::from_value(raw.clone()).unwrap();
+        apply_settings_migrations(&mut settings, &raw);
+        assert_eq!(settings.cloud_asr_provider, CloudAsrProvider::Stepfun);
+        assert_eq!(settings.dashscope_asr.model, "qwen3-asr-flash");
     }
 
     #[test]
@@ -1892,7 +1947,7 @@ mod tests {
         let raw = serde_json::json!({ "asr_provider": "local" });
         let mut settings: AppSettings = serde_json::from_value(raw.clone()).unwrap();
         apply_settings_migrations(&mut settings, &raw);
-        assert_eq!(settings.cloud_asr_provider, CloudAsrProvider::Stepfun);
+        assert_eq!(settings.cloud_asr_provider, CloudAsrProvider::Dashscope);
     }
 
     #[test]

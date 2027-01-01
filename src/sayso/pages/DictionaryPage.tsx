@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { toast } from "sonner";
-import { BookOpen, ChevronDown, Plus, Search, Trash2 } from "lucide-react";
+import { BookOpen, Plus, Search, Trash2 } from "lucide-react";
 import { commands, type DictionaryEntry } from "@/bindings";
 import { Button } from "@/components/ui/Button";
 import { useSettings } from "@/hooks/useSettings";
@@ -11,38 +11,24 @@ import { Page, Section, TextInput } from "../ui";
 interface DraftEntry {
   key: number;
   term: string;
-  aliases: string;
-  translation: string;
-  note: string;
+  /**
+   * The stored entry. Aliases, translation and note have no field here, but
+   * older or imported entries may carry them, so editing must not drop them.
+   */
+  stored?: DictionaryEntry;
 }
 
 let nextKey = 1;
 
-const Field: React.FC<
-  { label: string } & React.InputHTMLAttributes<HTMLInputElement>
-> = ({ label, ...inputProps }) => (
-  <label className="flex flex-col gap-1 min-w-0">
-    <span className="text-[11px] leading-4 text-muted">{label}</span>
-    <TextInput className="w-full" {...inputProps} />
-  </label>
-);
-
 const toDraft = (entry: DictionaryEntry): DraftEntry => ({
   key: nextKey++,
   term: entry.term,
-  aliases: (entry.aliases ?? []).join(", "),
-  translation: entry.translation ?? "",
-  note: entry.note ?? "",
+  stored: entry,
 });
 
-const toEntry = (draft: DraftEntry): DictionaryEntry => ({
-  term: draft.term.trim(),
-  aliases: draft.aliases
-    .split(/[,，、]/)
-    .map((a) => a.trim())
-    .filter(Boolean),
-  translation: draft.translation.trim() || null,
-  note: draft.note.trim() || null,
+const toEntry = ({ term, stored }: DraftEntry): DictionaryEntry => ({
+  ...stored,
+  term: term.trim(),
 });
 
 export const DictionaryPage: React.FC = () => {
@@ -52,16 +38,7 @@ export const DictionaryPage: React.FC = () => {
   const [query, setQuery] = useState("");
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState("");
-  // Keys of the rows showing their alias/translation/note fields.
-  const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const toggle = (key: number) =>
-    setExpanded((current) => {
-      const next = new Set(current);
-      if (!next.delete(key)) next.add(key);
-      return next;
-    });
 
   // Load once; afterwards the local draft is the source of truth while editing,
   // so rows with an empty term are not dropped mid-typing.
@@ -86,10 +63,10 @@ export const DictionaryPage: React.FC = () => {
     [],
   );
 
-  const update = (key: number, patch: Partial<DraftEntry>) => {
+  const update = (key: number, term: string) => {
     setDrafts((current) => {
       const next = (current ?? []).map((d) =>
-        d.key === key ? { ...d, ...patch } : d,
+        d.key === key ? { ...d, term } : d,
       );
       persist(next);
       return next;
@@ -106,20 +83,13 @@ export const DictionaryPage: React.FC = () => {
 
   const add = () => {
     setQuery("");
-    // A brand-new row opens expanded — the whole point of adding one is to
-    // fill it in.
     const key = nextKey++;
-    setExpanded((current) => new Set(current).add(key));
-    setDrafts((current) => [
-      { key, term: "", aliases: "", translation: "", note: "" },
-      ...(current ?? []),
-    ]);
+    setDrafts((current) => [{ key, term: "" }, ...(current ?? [])]);
   };
 
   const runImport = async (replace: boolean) => {
     const entries = await commands.importDictionaryText(importText, replace);
     setDrafts(entries.map(toDraft));
-    setExpanded(new Set());
     await refreshSettings();
     setImportOpen(false);
     setImportText("");
@@ -137,11 +107,7 @@ export const DictionaryPage: React.FC = () => {
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return drafts ?? [];
-    return (drafts ?? []).filter((d) =>
-      [d.term, d.aliases, d.translation, d.note].some((f) =>
-        f.toLowerCase().includes(q),
-      ),
-    );
+    return (drafts ?? []).filter((d) => d.term.toLowerCase().includes(q));
   }, [drafts, query]);
 
   return (
@@ -236,96 +202,31 @@ export const DictionaryPage: React.FC = () => {
           </p>
         )}
 
-        {visible.map((draft) => {
-          const open = expanded.has(draft.key);
-          // Aliases, translation and note are empty for most entries, so a row
-          // shows only its term. When one of them is filled in the chevron picks
-          // up the accent colour, or a collapsed row would hide its own content.
-          const hasExtras = [draft.aliases, draft.translation, draft.note].some(
-            (value) => value.trim(),
-          );
-
-          return (
-            <div key={draft.key} className="group">
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  className="flex-1 min-w-0 flex items-center gap-2 py-2 text-start cursor-pointer"
-                  aria-expanded={open}
-                  title={t("sayso.dictionary.more")}
-                  onClick={() => toggle(draft.key)}
-                >
-                  <span className="flex-1 min-w-0 truncate text-[14px]">
-                    {draft.term.trim() || (
-                      <span className="text-muted italic">
-                        {t("sayso.dictionary.term")}
-                      </span>
-                    )}
-                  </span>
-                  <ChevronDown
-                    size={14}
-                    className={`shrink-0 transition-transform ${
-                      open ? "rotate-180" : ""
-                    } ${hasExtras ? "text-accent" : "text-muted"}`}
-                  />
-                </button>
-                {/* A sibling rather than a child: buttons cannot nest. Hidden
-                    until hover so the list reads as plain words, but kept
-                    visible on an open row that is being edited. */}
-                <button
-                  type="button"
-                  className={`h-7 w-7 shrink-0 grid place-items-center rounded-control text-muted hover:text-error hover:bg-error/10 cursor-pointer transition-opacity ${
-                    open
-                      ? ""
-                      : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-                  }`}
-                  aria-label={t("sayso.common.delete")}
-                  title={t("sayso.common.delete")}
-                  onClick={() => remove(draft.key)}
-                >
-                  <Trash2 size={14} />
-                </button>
-              </div>
-              {open && (
-                <div className="pb-3 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-2">
-                  <Field
-                    label={t("sayso.dictionary.term")}
-                    value={draft.term}
-                    autoFocus={!draft.term}
-                    spellCheck={false}
-                    onChange={(e) =>
-                      update(draft.key, { term: e.target.value })
-                    }
-                  />
-                  <Field
-                    label={t("sayso.dictionary.aliases")}
-                    value={draft.aliases}
-                    placeholder={t("sayso.dictionary.aliasesPlaceholder")}
-                    spellCheck={false}
-                    onChange={(e) =>
-                      update(draft.key, { aliases: e.target.value })
-                    }
-                  />
-                  <Field
-                    label={t("sayso.dictionary.translation")}
-                    value={draft.translation}
-                    spellCheck={false}
-                    onChange={(e) =>
-                      update(draft.key, { translation: e.target.value })
-                    }
-                  />
-                  <Field
-                    label={t("sayso.dictionary.note")}
-                    value={draft.note}
-                    onChange={(e) =>
-                      update(draft.key, { note: e.target.value })
-                    }
-                  />
-                </div>
-              )}
-            </div>
-          );
-        })}
+        {visible.map((draft) => (
+          <div key={draft.key} className="group flex items-center gap-1 py-0.5">
+            {/* Borderless until hovered or focused, so the list reads as
+                plain words. The small margin keeps the focus ring from being
+                clipped by the scrolling list. */}
+            <TextInput
+              className="flex-1 ms-0.5 border-transparent bg-transparent hover:border-border focus:bg-surface"
+              aria-label={t("sayso.dictionary.term")}
+              placeholder={t("sayso.dictionary.term")}
+              value={draft.term}
+              autoFocus={!draft.term}
+              spellCheck={false}
+              onChange={(e) => update(draft.key, e.target.value)}
+            />
+            <button
+              type="button"
+              className="h-7 w-7 shrink-0 grid place-items-center rounded-control text-muted hover:text-error hover:bg-error/10 cursor-pointer transition-opacity opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+              aria-label={t("sayso.common.delete")}
+              title={t("sayso.common.delete")}
+              onClick={() => remove(draft.key)}
+            >
+              <Trash2 size={14} />
+            </button>
+          </div>
+        ))}
       </Section>
     </Page>
   );

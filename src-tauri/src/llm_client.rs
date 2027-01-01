@@ -47,7 +47,7 @@ struct ReasoningParams {
     reasoning: Option<ReasoningConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<Value>,
-    /// Alibaba DashScope (Qwen3 family) uses its own boolean switch.
+    /// Boolean switch used by Alibaba DashScope (Qwen3 family) and SiliconFlow.
     #[serde(skip_serializing_if = "Option::is_none")]
     enable_thinking: Option<bool>,
 }
@@ -73,8 +73,9 @@ fn reasoning_disable_params(provider: &PostProcessProvider) -> ReasoningParams {
             thinking: Some(serde_json::json!({ "type": "disabled" })),
             ..Default::default()
         }
-    } else if base_url.contains("dashscope") {
+    } else if base_url.contains("dashscope") || base_url.contains("api.siliconflow.") {
         // https://help.aliyun.com/zh/model-studio/deep-thinking
+        // https://docs.siliconflow.cn/docs/api/chat-completions-post
         ReasoningParams {
             enable_thinking: Some(false),
             ..Default::default()
@@ -504,12 +505,23 @@ pub async fn send_chat_completion_with_schema(
 
 /// Fetch available models from an OpenAI-compatible API
 /// Returns a list of model IDs
+/// Model list URL. SiliconFlow also hosts image, speech and embedding models,
+/// so ask it for chat models only.
+fn models_url(provider: &PostProcessProvider) -> String {
+    let base_url = provider.base_url.trim_end_matches('/');
+    let filter = if provider.id == crate::settings::SILICONFLOW_PROVIDER_ID {
+        "?sub_type=chat"
+    } else {
+        ""
+    };
+    format!("{base_url}/models{filter}")
+}
+
 pub async fn fetch_models(
     provider: &PostProcessProvider,
     api_key: String,
 ) -> Result<Vec<String>, String> {
-    let base_url = provider.base_url.trim_end_matches('/');
-    let url = format!("{}/models", base_url);
+    let url = models_url(provider);
 
     debug!("Fetching models from: {}", sanitized_url_for_log(&url));
 
@@ -814,6 +826,55 @@ mod tests {
         assert_eq!(json["thinking"]["type"], "disabled");
         assert!(json.get("enable_thinking").is_none());
         assert!(json.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn siliconflow_disables_thinking_and_lists_chat_models_only() {
+        for base_url in [
+            "https://api.siliconflow.cn/v1",
+            "https://api.siliconflow.com/v1/",
+        ] {
+            let provider = provider("siliconflow", base_url);
+            let json = request_json(reasoning_disable_params(&provider));
+            assert_eq!(json["enable_thinking"], false);
+            assert!(json.get("reasoning_effort").is_none());
+            assert!(json.get("thinking").is_none());
+            assert_eq!(
+                models_url(&provider),
+                format!("{}/models?sub_type=chat", base_url.trim_end_matches('/'))
+            );
+        }
+        assert_eq!(
+            models_url(&provider("deepseek", "https://api.deepseek.com")),
+            "https://api.deepseek.com/models"
+        );
+    }
+
+    /// Live check that the SiliconFlow preset reaches the chat endpoint (an
+    /// invalid key must yield 401, not 404). Run with
+    /// `SAYSO_LIVE_TESTS=1 cargo test --lib live_siliconflow -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_siliconflow_preset_reaches_chat_endpoint() {
+        if std::env::var("SAYSO_LIVE_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
+        let settings = crate::settings::get_default_settings();
+        let id = crate::settings::SILICONFLOW_PROVIDER_ID;
+        let result = tauri::async_runtime::block_on(send_chat_completion_with_schema(
+            settings.post_process_provider(id).unwrap(),
+            "sk-sayso-invalid-key".into(),
+            &settings.post_process_models[id],
+            "ping".into(),
+            Some("reply with pong".into()),
+            None,
+            true,
+        ));
+        let err = result.expect_err("an invalid key must fail");
+        assert!(
+            err.contains("401"),
+            "expected 401 from the chat endpoint, got: {err}"
+        );
     }
 
     #[test]

@@ -1,4 +1,6 @@
-import React from "react";
+import React, { useState } from "react";
+import { useTranslation } from "react-i18next";
+import { Eye, EyeOff } from "lucide-react";
 
 export const Page: React.FC<{
   title: string;
@@ -268,6 +270,41 @@ export const TextInput = React.forwardRef<
   />
 ));
 TextInput.displayName = "TextInput";
+
+/** Full-width field for an API key: masked, with an eye button to reveal it. */
+export const SecretInput: React.FC<
+  Omit<React.InputHTMLAttributes<HTMLInputElement>, "type" | "className">
+> = (props) => {
+  const { t } = useTranslation();
+  const [visible, setVisible] = useState(false);
+  const label = t(visible ? "sayso.common.hideKey" : "sayso.common.showKey");
+  const Icon = visible ? EyeOff : Eye;
+  return (
+    <div className="relative w-full">
+      <TextInput
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="off"
+        spellCheck={false}
+        {...props}
+        className="w-full pe-10"
+        type={visible ? "text" : "password"}
+      />
+      <button
+        type="button"
+        aria-label={label}
+        title={label}
+        // Keep focus in the field, so revealing a half-typed key neither
+        // moves the caret nor triggers the save on blur.
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => setVisible((v) => !v)}
+        className="absolute inset-y-0 end-0 w-10 flex items-center justify-center rounded-control text-muted hover:text-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 cursor-pointer"
+      >
+        <Icon size={16} aria-hidden />
+      </button>
+    </div>
+  );
+};
 
 export const SelectInput: React.FC<
   React.SelectHTMLAttributes<HTMLSelectElement>
