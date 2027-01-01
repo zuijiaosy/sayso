@@ -671,6 +671,9 @@ pub struct AppSettings {
     /// API keys for cloud ASR providers, keyed by provider id.
     #[serde(default)]
     pub asr_api_keys: SecretMap,
+    /// Prices the user set. Built-in prices live in `billing.rs`.
+    #[serde(default)]
+    pub model_prices: Vec<crate::billing::ModelPrice>,
 }
 
 fn default_translate_target_language() -> String {
@@ -1218,6 +1221,7 @@ pub fn get_default_settings() -> AppSettings {
         glm_asr: GlmAsrSettings::default(),
         stepfun_asr: StepFunAsrSettings::default(),
         asr_api_keys: SecretMap::default(),
+        model_prices: Vec::new(),
     }
 }
 

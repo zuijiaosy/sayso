@@ -5,6 +5,8 @@ mod asr;
 mod audio_feedback;
 pub mod audio_toolkit;
 mod autostart;
+mod billing;
+mod call_log;
 mod catalog;
 pub mod cli;
 mod clipboard;
@@ -794,6 +796,10 @@ pub fn run(cli_args: CliArgs) {
             commands::transcription::unload_model_manually,
             commands::history::get_history_entries,
             commands::history::get_usage_days,
+            commands::history::get_entry_bill,
+            commands::history::get_billing_summary,
+            commands::billing::get_model_prices,
+            commands::billing::set_model_price,
             commands::history::toggle_history_entry_saved,
             commands::history::get_audio_file_path,
             commands::history::delete_history_entry,
@@ -804,6 +810,7 @@ pub fn run(cli_args: CliArgs) {
         ])
         .events(collect_events![
             managers::history::HistoryUpdatePayload,
+            managers::history::BillingChangedEvent,
             managers::transcription::StreamTextEvent,
             managers::transcription::StreamPhaseEvent,
             voice::SessionModeEvent,

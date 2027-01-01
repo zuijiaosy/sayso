@@ -1,3 +1,5 @@
+use crate::billing::CallKind;
+use crate::call_log::CallLog;
 use crate::settings::PostProcessProvider;
 use crate::trace::TokenUsage;
 use log::{debug, error, info};
@@ -298,6 +300,16 @@ fn sanitized_url(url: &reqwest::Url) -> String {
     url.to_string()
 }
 
+/// Whether `url` points at a server on this computer, such as Ollama.
+fn is_this_computer(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        matches!(
+            url.host_str(),
+            Some("localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0")
+        )
+    })
+}
+
 fn sanitized_url_for_log(url: &str) -> String {
     reqwest::Url::parse(url)
         .map(|url| sanitized_url(&url))
@@ -348,6 +360,7 @@ pub async fn send_chat_completion(
     model: &str,
     prompt: String,
     disable_reasoning: bool,
+    log: &CallLog,
 ) -> Result<ChatCompletion, String> {
     send_chat_completion_with_schema(
         provider,
@@ -357,6 +370,7 @@ pub async fn send_chat_completion(
         None,
         None,
         disable_reasoning,
+        log,
     )
     .await
 }
@@ -371,6 +385,7 @@ pub async fn send_chat_completion(
 /// upstreams reject with 400), so a 400/422 answer to such a request triggers
 /// one retry without the fields, and the rejection is remembered per
 /// (base_url, model) so later requests skip the failing attempt entirely.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_chat_completion_with_schema(
     provider: &PostProcessProvider,
     api_key: String,
@@ -379,6 +394,7 @@ pub async fn send_chat_completion_with_schema(
     system_prompt: Option<String>,
     json_schema: Option<Value>,
     disable_reasoning: bool,
+    log: &CallLog,
 ) -> Result<ChatCompletion, String> {
     let base_url = provider.base_url.trim_end_matches('/');
     let url = format!("{}/chat/completions", base_url);
@@ -432,12 +448,15 @@ pub async fn send_chat_completion_with_schema(
         reasoning,
     };
 
-    let mut response = client
-        .post(&url)
-        .json(&request_body)
-        .send()
-        .await
-        .map_err(|e| report_reqwest_error("HTTP request failed", &e))?;
+    let local = is_this_computer(&url);
+    let mut call = log.start(CallKind::Llm, &provider.id, model, local);
+    let mut response = match client.post(&url).json(&request_body).send().await {
+        Ok(response) => response,
+        Err(e) => {
+            call.failed(&e);
+            return Err(report_reqwest_error("HTTP request failed", &e));
+        }
+    };
     let mut status = response.status();
     debug!(
         "Chat completion response received with status {} over {:?} from {}",
@@ -461,12 +480,15 @@ pub async fn send_chat_completion_with_schema(
         );
 
         request_body.reasoning = ReasoningParams::default();
-        response = client
-            .post(&url)
-            .json(&request_body)
-            .send()
-            .await
-            .map_err(|e| report_reqwest_error("HTTP retry failed", &e))?;
+        call.http_error(status.as_u16());
+        call = log.start(CallKind::Llm, &provider.id, model, local);
+        response = match client.post(&url).json(&request_body).send().await {
+            Ok(response) => response,
+            Err(e) => {
+                call.failed(&e);
+                return Err(report_reqwest_error("HTTP retry failed", &e));
+            }
+        };
         status = response.status();
         debug!(
             "Chat completion retry response received with status {} over {:?} from {}",
@@ -485,6 +507,7 @@ pub async fn send_chat_completion_with_schema(
     }
 
     if !status.is_success() {
+        call.http_error(status.as_u16());
         let error_text = response
             .text()
             .await
@@ -495,10 +518,18 @@ pub async fn send_chat_completion_with_schema(
         ));
     }
 
-    let completion: ChatCompletionResponse = response
+    let body: Value = response
         .json()
         .await
         .map_err(|e| report_reqwest_error("Failed to parse API response", &e))?;
+    // Log the usage before looking at the content: a reply that cannot be used
+    // is billed all the same.
+    call.answered(&body);
+    let completion: ChatCompletionResponse = serde_json::from_value(body).map_err(|_| {
+        // serde's message can quote the reply, which may hold dictated text.
+        log.reject_last_reply();
+        "Failed to parse API response (unexpected shape)".to_string()
+    })?;
 
     Ok(completion.into_completion())
 }
@@ -647,6 +678,40 @@ mod tests {
         });
 
         format!("http://{address}")
+    }
+
+    #[test]
+    fn a_billed_reply_is_logged_even_when_it_cannot_be_used() {
+        for (body, usable) in [
+            (
+                r#"{"choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":888,"completion_tokens":9,"prompt_cache_hit_tokens":640}}"#,
+                true,
+            ),
+            (
+                r#"{"choices":null,"usage":{"prompt_tokens":888,"completion_tokens":9,"prompt_cache_hit_tokens":640}}"#,
+                false,
+            ),
+        ] {
+            let log = CallLog::default();
+            let result = tauri::async_runtime::block_on(async {
+                let provider = provider("deepseek", &serve_one_response("200 OK", body).await);
+                send_chat_completion(
+                    &provider,
+                    "k".into(),
+                    "deepseek-flash",
+                    "x".into(),
+                    false,
+                    &log,
+                )
+                .await
+            });
+            assert_eq!(result.is_ok(), usable);
+            let calls = log.snapshot();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].status == crate::call_log::CallStatus::Ok, usable);
+            assert_eq!(calls[0].usage.input_tokens, Some(888));
+            assert_eq!(calls[0].usage.cached_tokens, Some(640));
+        }
     }
 
     #[test]
@@ -811,6 +876,7 @@ mod tests {
             Some("reply with pong".into()),
             None,
             true,
+            &CallLog::default(),
         ));
         let err = result.expect_err("an invalid key must fail");
         assert!(
@@ -869,6 +935,7 @@ mod tests {
             Some("reply with pong".into()),
             None,
             true,
+            &CallLog::default(),
         ));
         let err = result.expect_err("an invalid key must fail");
         assert!(
@@ -887,6 +954,16 @@ mod tests {
         assert_eq!(json["enable_thinking"], false);
         assert!(json.get("reasoning_effort").is_none());
         assert!(json.get("thinking").is_none());
+    }
+
+    #[test]
+    fn only_loopback_servers_count_as_local() {
+        assert!(is_this_computer(
+            "http://localhost:11434/v1/chat/completions"
+        ));
+        assert!(is_this_computer("http://[::1]:8080/v1"));
+        assert!(!is_this_computer("https://api.siliconflow.cn/v1"));
+        assert!(!is_this_computer("https://localhost.example.com/v1"));
     }
 
     #[test]

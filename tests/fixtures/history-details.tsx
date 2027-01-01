@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
+import { mockIPC } from "@tauri-apps/api/mocks";
 import en from "../../src/i18n/locales/en/translation.json";
 import zh from "../../src/i18n/locales/zh/translation.json";
 import { HistoryDetailsModal } from "../../src/sayso/pages/HistoryDetailsModal";
@@ -15,6 +16,7 @@ await i18n.use(initReactI18next).init({
   resources: { en: { translation: en }, zh: { translation: zh } },
 });
 useSettingsStore.setState({ isLoading: false });
+mockIPC(() => ({ models: [], cost_nano: 0, complete: true }));
 
 const entry: HistoryEntry = {
   id: 1,
@@ -30,6 +32,7 @@ const entry: HistoryEntry = {
   audio_ms: 1000,
   asr: { provider: "local", model: null, usage: null, ms: 100 },
   llm: null,
+  cost: null,
 };
 
 function Fixture() {

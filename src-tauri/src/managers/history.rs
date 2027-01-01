@@ -1,3 +1,5 @@
+use crate::billing::{self, CallKind, ModelPrice};
+use crate::call_log::{CallLog, CallRecord, CallStatus};
 use crate::trace::{AsrTrace, LlmTrace, TokenUsage};
 use crate::voice::SessionMode;
 use anyhow::{anyhow, Result};
@@ -9,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tauri::AppHandle;
 use tauri_specta::Event;
 
@@ -58,14 +61,45 @@ static MIGRATIONS: &[M] = &[
         ALTER TABLE transcription_history ADD COLUMN llm_output_tokens INTEGER;
         ALTER TABLE transcription_history ADD COLUMN llm_ms INTEGER;",
     ),
+    // One row per request sent to a model, with the price it was charged at.
+    // Rows outlive the history entry they belong to, so totals never shrink.
+    // `calls_recorded` stays 0 on entries saved before this table existed.
+    M::up(
+        "CREATE TABLE model_calls (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entry_id INTEGER,
+            started_at INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            local BOOLEAN NOT NULL,
+            status TEXT NOT NULL,
+            ms INTEGER,
+            seconds INTEGER,
+            seconds_estimated BOOLEAN NOT NULL,
+            input_tokens INTEGER,
+            cached_tokens INTEGER,
+            output_tokens INTEGER,
+            price TEXT,
+            cost_nano INTEGER
+        );
+        CREATE INDEX model_calls_entry ON model_calls(entry_id);
+        ALTER TABLE transcription_history ADD COLUMN calls_recorded BOOLEAN NOT NULL DEFAULT 0;",
+    ),
 ];
 
-/// Every column of `transcription_history`, in the order `map_history_entry`
-/// reads them. Kept in one place so a new column only has to be added once.
+/// Every column of `transcription_history` that `map_history_entry` reads, plus
+/// the entry's cost from `model_calls`. Kept in one place so a new column only has to be added once.
 const ENTRY_COLUMNS: &str = "id, file_name, timestamp, saved, title, transcription_text, \
      post_processed_text, post_process_prompt, post_process_requested, mode, audio_ms, \
      asr_provider, asr_model, asr_input_tokens, asr_output_tokens, asr_ms, \
-     llm_provider, llm_model, llm_input_tokens, llm_output_tokens, llm_ms";
+     llm_provider, llm_model, llm_input_tokens, llm_output_tokens, llm_ms, \
+     (SELECT COALESCE(SUM(cost_nano), 0) FROM model_calls \
+      WHERE entry_id = transcription_history.id) AS cost_nano, \
+     (calls_recorded AND NOT EXISTS (SELECT 1 FROM model_calls \
+      WHERE entry_id = transcription_history.id AND cost_nano IS NULL)) AS cost_complete, \
+     (calls_recorded OR EXISTS (SELECT 1 FROM model_calls \
+      WHERE entry_id = transcription_history.id)) AS has_cost";
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
 pub struct PaginatedHistory {
@@ -84,6 +118,14 @@ pub enum HistoryUpdatePayload {
     Deleted { id: i64 },
     #[serde(rename = "toggled")]
     Toggled { id: i64 },
+}
+
+/// What an entry cost in total, over the speech and text models.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+pub struct EntryCost {
+    pub cost_nano: i64,
+    /// False when part of the cost is unknown and so missing from `cost_nano`.
+    pub complete: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -106,6 +148,8 @@ pub struct HistoryEntry {
     pub asr: Option<AsrTrace>,
     /// Text model that produced `post_processed_text`, when one did.
     pub llm: Option<LlmTrace>,
+    /// `None` for entries saved before billing was recorded.
+    pub cost: Option<EntryCost>,
 }
 
 /// Everything needed to insert a history entry; the id, timestamp and title
@@ -197,12 +241,118 @@ pub struct UsageDay {
     pub audio_ms: i64,
 }
 
+/// Everything one entry (or all time) spent on one model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+pub struct ModelCost {
+    pub kind: CallKind,
+    pub provider: String,
+    pub model: String,
+    pub local: bool,
+    pub calls: i64,
+    /// Calls whose result was not used: refused, cut off, or unusable.
+    pub failed_calls: i64,
+    /// Calls with no known cost, left out of `cost_nano`.
+    pub unknown_calls: i64,
+    /// Some of the unknown calls are unknown because the model has no price.
+    pub missing_price: bool,
+    /// Charged by token; a vendor may report seconds as well.
+    pub billed_by_tokens: bool,
+    pub seconds: Option<i64>,
+    pub seconds_estimated: bool,
+    pub input_tokens: Option<i64>,
+    pub cached_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    /// Time spent in all answered calls together, and per answered call.
+    pub total_ms: Option<i64>,
+    pub average_ms: Option<i64>,
+    /// Nano-yuan (1e-9 CNY).
+    pub cost_nano: i64,
+}
+
+/// What one history entry cost.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+pub struct EntryBill {
+    pub models: Vec<ModelCost>,
+    pub cost_nano: i64,
+    /// False when a call has no known cost, or the entry predates billing.
+    pub complete: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+pub struct CostTotal {
+    pub cost_nano: i64,
+    pub unknown_calls: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+pub struct BillingSummary {
+    pub week: CostTotal,
+    pub all: CostTotal,
+    /// Time of the first recorded call, in Unix seconds.
+    pub since: Option<i64>,
+    pub models: Vec<ModelCost>,
+}
+
+/// Calls were saved without a history entry changing.
+#[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
+pub struct BillingChangedEvent {}
+
+/// The calls of one operation. Whatever has not been saved with a history
+/// entry when this is dropped is saved on its own, so a cancelled or failed
+/// operation still shows up in the totals.
+pub struct CallSession {
+    history: Arc<HistoryManager>,
+    entry_id: Option<i64>,
+    log: CallLog,
+}
+
+impl CallSession {
+    /// `entry_id` is the existing entry the calls are for, if there is one.
+    pub fn new(history: &Arc<HistoryManager>, entry_id: Option<i64>) -> Self {
+        Self {
+            history: Arc::clone(history),
+            entry_id,
+            log: CallLog::default(),
+        }
+    }
+
+    pub fn log(&self) -> &CallLog {
+        &self.log
+    }
+}
+
+impl Drop for CallSession {
+    fn drop(&mut self) {
+        let calls = self.log.snapshot();
+        if calls.is_empty() {
+            return;
+        }
+        if let Err(e) = self.history.save_calls(self.entry_id, &calls) {
+            error!("Failed to save {} model calls: {}", calls.len(), e);
+        }
+    }
+}
+
 fn mode_to_str(mode: SessionMode) -> &'static str {
     match mode {
         // A scene dictation is still a dictation for history and usage; its
         // saved prompt shows which one ran.
         SessionMode::Dictate | SessionMode::Scene => "dictate",
         SessionMode::Translate => "translate",
+    }
+}
+
+fn kind_to_str(kind: CallKind) -> &'static str {
+    match kind {
+        CallKind::Asr => "asr",
+        CallKind::Llm => "llm",
+    }
+}
+
+fn kind_from_str(value: &str) -> CallKind {
+    match value {
+        "llm" => CallKind::Llm,
+        _ => CallKind::Asr,
     }
 }
 
@@ -378,6 +528,14 @@ impl HistoryManager {
                 usage,
                 ms,
             }),
+            cost: if row.get("has_cost")? {
+                Some(EntryCost {
+                    cost_nano: row.get("cost_nano")?,
+                    complete: row.get("cost_complete")?,
+                })
+            } else {
+                None
+            },
         })
     }
 
@@ -460,16 +618,197 @@ impl HistoryManager {
         Ok(days)
     }
 
+    fn prices(&self) -> Vec<ModelPrice> {
+        crate::settings::get_settings(&self.app_handle).model_prices
+    }
+
+    fn save_calls(&self, entry_id: Option<i64>, calls: &[CallRecord]) -> Result<()> {
+        let mut conn = self.get_connection()?;
+        let tx = conn.transaction()?;
+        Self::insert_calls_with_conn(&tx, entry_id, calls, &self.prices())?;
+        tx.commit()?;
+        // A failed retry adds to the cost of an entry that is already listed.
+        let entry = entry_id.and_then(|id| Self::entry_with_conn(&conn, id).ok());
+        let emitted = match entry {
+            Some(entry) => HistoryUpdatePayload::Updated { entry }.emit(&self.app_handle),
+            None => BillingChangedEvent {}.emit(&self.app_handle),
+        };
+        if let Err(e) = emitted {
+            error!("Failed to announce saved model calls: {}", e);
+        }
+        Ok(())
+    }
+
+    /// Price each call and store it together with the unit price used.
+    fn insert_calls_with_conn(
+        conn: &Connection,
+        entry_id: Option<i64>,
+        calls: &[CallRecord],
+        prices: &[ModelPrice],
+    ) -> Result<()> {
+        for call in calls {
+            let (price, cost) = if call.local || call.status == CallStatus::Refused {
+                (None, Some(0))
+            } else {
+                match billing::price_for(prices, &call.provider, &call.model) {
+                    Some(price) => {
+                        let (applied, cost) = billing::charge(&call.usage, &price, call.started_at);
+                        (Some(serde_json::to_string(&applied)?), cost)
+                    }
+                    None => (None, None),
+                }
+            };
+            conn.execute(
+                "INSERT INTO model_calls (
+                    entry_id, started_at, kind, provider, model, local, status, ms, seconds,
+                    seconds_estimated, input_tokens, cached_tokens, output_tokens, price, cost_nano
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    entry_id,
+                    call.started_at,
+                    kind_to_str(call.kind),
+                    call.provider,
+                    call.model,
+                    call.local,
+                    call.status.as_str(),
+                    call.ms,
+                    call.usage.seconds,
+                    call.usage.seconds_estimated,
+                    call.usage.input_tokens,
+                    call.usage.cached_tokens,
+                    call.usage.output_tokens,
+                    price,
+                    cost,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Cost per model, over one entry or over everything ever recorded.
+    fn model_costs_with_conn(conn: &Connection, entry_id: Option<i64>) -> Result<Vec<ModelCost>> {
+        let mut sql = String::from(
+            "SELECT kind, provider, model, local, COUNT(*) AS calls,
+                    SUM(status != 'ok') AS failed_calls,
+                    SUM(cost_nano IS NULL) AS unknown_calls,
+                    MAX(cost_nano IS NULL AND price IS NULL) AS missing_price,
+                    COALESCE(MAX(json_extract(price, '$.unit') = 'tokens'), 0)
+                        AS billed_by_tokens,
+                    SUM(seconds) AS seconds, MAX(seconds_estimated) AS seconds_estimated,
+                    SUM(input_tokens) AS input_tokens, SUM(cached_tokens) AS cached_tokens,
+                    SUM(output_tokens) AS output_tokens,
+                    SUM(CASE WHEN status IN ('ok', 'rejected') THEN ms END) AS total_ms,
+                    CAST(ROUND(AVG(CASE WHEN status IN ('ok', 'rejected') THEN ms END))
+                         AS INTEGER) AS average_ms,
+                    COALESCE(SUM(cost_nano), 0) AS cost_nano
+             FROM model_calls",
+        );
+        if entry_id.is_some() {
+            sql.push_str(" WHERE entry_id = ?1");
+        }
+        sql.push_str(" GROUP BY kind, provider, model, local ORDER BY kind, MIN(id)");
+        let mut stmt = conn.prepare(&sql)?;
+        let costs = stmt
+            .query_map(params_from_iter(entry_id.iter()), |row| {
+                Ok(ModelCost {
+                    kind: kind_from_str(&row.get::<_, String>("kind")?),
+                    provider: row.get("provider")?,
+                    model: row.get("model")?,
+                    local: row.get("local")?,
+                    calls: row.get("calls")?,
+                    failed_calls: row.get("failed_calls")?,
+                    unknown_calls: row.get("unknown_calls")?,
+                    missing_price: row.get("missing_price")?,
+                    billed_by_tokens: row.get("billed_by_tokens")?,
+                    seconds: row.get("seconds")?,
+                    seconds_estimated: row.get("seconds_estimated")?,
+                    input_tokens: row.get("input_tokens")?,
+                    cached_tokens: row.get("cached_tokens")?,
+                    output_tokens: row.get("output_tokens")?,
+                    total_ms: row.get("total_ms")?,
+                    average_ms: row.get("average_ms")?,
+                    cost_nano: row.get("cost_nano")?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(costs)
+    }
+
+    /// Cloud models that have been called, for the price list.
+    pub fn called_models(&self) -> Result<Vec<(CallKind, String, String)>> {
+        let conn = self.get_connection()?;
+        let costs = Self::model_costs_with_conn(&conn, None)?;
+        Ok(costs
+            .into_iter()
+            .filter(|m| !m.local)
+            .map(|m| (m.kind, m.provider, m.model))
+            .collect())
+    }
+
+    pub fn get_entry_bill(&self, id: i64) -> Result<EntryBill> {
+        Self::entry_bill_with_conn(&self.get_connection()?, id)
+    }
+
+    fn entry_bill_with_conn(conn: &Connection, id: i64) -> Result<EntryBill> {
+        let recorded: bool = conn
+            .query_row(
+                "SELECT calls_recorded FROM transcription_history WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("History entry {} not found", id))?;
+        let models = Self::model_costs_with_conn(conn, Some(id))?;
+        Ok(EntryBill {
+            cost_nano: models.iter().map(|m| m.cost_nano).sum(),
+            complete: recorded && models.iter().all(|m| m.unknown_calls == 0),
+            models,
+        })
+    }
+
+    /// Totals for the Usage page. `week_start` is the local start of the week.
+    pub fn get_billing_summary(&self, week_start: i64) -> Result<BillingSummary> {
+        Self::billing_summary_with_conn(&self.get_connection()?, week_start)
+    }
+
+    fn billing_summary_with_conn(conn: &Connection, week_start: i64) -> Result<BillingSummary> {
+        let total = |from: i64| {
+            conn.query_row(
+                "SELECT COALESCE(SUM(cost_nano), 0), COUNT(*) - COUNT(cost_nano)
+                 FROM model_calls WHERE started_at >= ?1",
+                params![from],
+                |row| {
+                    Ok(CostTotal {
+                        cost_nano: row.get(0)?,
+                        unknown_calls: row.get(1)?,
+                    })
+                },
+            )
+        };
+        Ok(BillingSummary {
+            week: total(week_start)?,
+            all: total(i64::MIN)?,
+            since: conn.query_row("SELECT MIN(started_at) FROM model_calls", [], |r| r.get(0))?,
+            models: Self::model_costs_with_conn(conn, None)?,
+        })
+    }
+
     /// Save a new history entry to the database.
     /// The WAV file should already have been written to the recordings directory.
-    pub fn save_entry(&self, new: NewHistoryEntry) -> Result<HistoryEntry> {
+    /// `calls` are the requests made for it; they are cleared once saved.
+    pub fn save_entry(&self, new: NewHistoryEntry, calls: &CallLog) -> Result<HistoryEntry> {
         let timestamp = Utc::now().timestamp();
         let title = self.format_timestamp_title(timestamp);
 
-        let conn = self.get_connection()?;
-        let entry = Self::insert_entry_with_conn(&conn, new, timestamp, title)?;
-
-        Self::record_usage_with_conn(&conn, &entry)?;
+        let mut conn = self.get_connection()?;
+        let tx = conn.transaction()?;
+        let entry = Self::insert_entry_with_conn(&tx, new, timestamp, title)?;
+        Self::record_usage_with_conn(&tx, &entry)?;
+        Self::insert_calls_with_conn(&tx, Some(entry.id), &calls.snapshot(), &self.prices())?;
+        // Read it back, now that its calls give it a cost.
+        let entry = Self::entry_with_conn(&tx, entry.id)?;
+        tx.commit()?;
+        calls.clear();
 
         debug!("Saved history entry with id {}", entry.id);
 
@@ -516,9 +855,10 @@ impl HistoryManager {
                 llm_model,
                 llm_input_tokens,
                 llm_output_tokens,
-                llm_ms
+                llm_ms,
+                calls_recorded
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                      ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                      ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, 1)",
             params![
                 &new.file_name,
                 timestamp,
@@ -559,12 +899,14 @@ impl HistoryManager {
             audio_ms: new.audio_ms,
             asr: new.asr,
             llm: new.llm,
+            cost: None,
         })
     }
 
     /// Update an existing history entry with new transcription results (used by
     /// retry). The route columns are overwritten too, so a retry that skips the
     /// text model clears the old one.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_transcription(
         &self,
         id: i64,
@@ -573,10 +915,12 @@ impl HistoryManager {
         post_process_prompt: Option<String>,
         asr: Option<AsrTrace>,
         llm: Option<LlmTrace>,
+        calls: &CallLog,
     ) -> Result<HistoryEntry> {
-        let conn = self.get_connection()?;
-        let entry = Self::update_transcription_with_conn(
-            &conn,
+        let mut conn = self.get_connection()?;
+        let tx = conn.transaction()?;
+        Self::update_transcription_with_conn(
+            &tx,
             id,
             transcription_text,
             post_processed_text,
@@ -584,6 +928,10 @@ impl HistoryManager {
             asr.as_ref(),
             llm.as_ref(),
         )?;
+        Self::insert_calls_with_conn(&tx, Some(id), &calls.snapshot(), &self.prices())?;
+        let entry = Self::entry_with_conn(&tx, id)?;
+        tx.commit()?;
+        calls.clear();
 
         debug!("Updated transcription for history entry {}", id);
 
@@ -647,6 +995,10 @@ impl HistoryManager {
             return Err(anyhow!("History entry {} not found", id));
         }
 
+        Self::entry_with_conn(conn, id)
+    }
+
+    fn entry_with_conn(conn: &Connection, id: i64) -> Result<HistoryEntry> {
         Ok(conn.query_row(
             &format!("SELECT {ENTRY_COLUMNS} FROM transcription_history WHERE id = ?1"),
             params![id],
@@ -971,6 +1323,7 @@ impl HistoryManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::billing::CallUsage;
     use rusqlite::{params, Connection};
 
     fn setup_conn() -> Connection {
@@ -1034,6 +1387,7 @@ mod tests {
             audio_ms,
             asr: None,
             llm: None,
+            cost: None,
         }
     }
 
@@ -1344,5 +1698,248 @@ mod tests {
 
         let days = HistoryManager::get_usage_days_with_conn(&conn, None).expect("usage days");
         assert!(days.is_empty());
+    }
+
+    fn call(provider: &str, model: &str, status: CallStatus, usage: CallUsage) -> CallRecord {
+        CallRecord {
+            kind: match provider {
+                "deepseek" | "custom" => CallKind::Llm,
+                _ => CallKind::Asr,
+            },
+            provider: provider.into(),
+            model: model.into(),
+            local: provider == "local",
+            started_at: 1_798_848_000, // Saturday 2027-01-02, off-peak all day
+            ms: Some(500),
+            status,
+            usage,
+        }
+    }
+
+    fn speech(seconds: i64) -> CallRecord {
+        let usage = CallUsage {
+            seconds: Some(seconds),
+            ..Default::default()
+        };
+        call("dashscope", "qwen-audio-4-asr", CallStatus::Ok, usage)
+    }
+
+    fn chat(status: CallStatus) -> CallRecord {
+        let usage = match status {
+            CallStatus::Unfinished => CallUsage::default(),
+            _ => CallUsage {
+                input_tokens: Some(888),
+                cached_tokens: Some(640),
+                output_tokens: Some(9),
+                ..Default::default()
+            },
+        };
+        call("deepseek", "deepseek-flash", status, usage)
+    }
+
+    fn save(conn: &Connection, calls: &[CallRecord]) -> i64 {
+        let entry =
+            HistoryManager::insert_entry_with_conn(conn, new_entry("hi"), 100, "t".into()).unwrap();
+        HistoryManager::insert_calls_with_conn(conn, Some(entry.id), calls, &[]).unwrap();
+        entry.id
+    }
+
+    fn bill(conn: &Connection, id: i64) -> EntryBill {
+        HistoryManager::entry_bill_with_conn(conn, id).unwrap()
+    }
+
+    fn summary(conn: &Connection) -> BillingSummary {
+        HistoryManager::billing_summary_with_conn(conn, 0).unwrap()
+    }
+
+    #[test]
+    fn bill_adds_up_chunks_and_rejected_replies() {
+        let conn = setup_conn();
+        // 176 s + 14 s at 0.0002 CNY/s, and two off-peak replies at 0.0002968.
+        let id = save(
+            &conn,
+            &[
+                speech(176),
+                speech(14),
+                chat(CallStatus::Rejected),
+                chat(CallStatus::Ok),
+            ],
+        );
+        let bill = bill(&conn, id);
+        assert!(bill.complete);
+        assert_eq!(bill.cost_nano, 38_000_000 + 2 * 296_800);
+        assert_eq!(bill.models.len(), 2);
+        assert_eq!(bill.models[0].seconds, Some(190));
+        assert!(!bill.models[0].billed_by_tokens);
+        assert!(bill.models[1].billed_by_tokens);
+        assert_eq!(bill.models[1].calls, 2);
+        assert_eq!(bill.models[1].failed_calls, 1);
+        assert_eq!(bill.models[1].cached_tokens, Some(1280));
+    }
+
+    #[test]
+    fn unknown_calls_make_the_total_incomplete() {
+        let conn = setup_conn();
+        let id = save(&conn, &[speech(10), chat(CallStatus::Unfinished)]);
+        let timed_out = bill(&conn, id);
+        assert!(!timed_out.complete);
+        assert_eq!(timed_out.cost_nano, 2_000_000);
+        assert!(!timed_out.models[1].missing_price);
+
+        let usage = chat(CallStatus::Ok).usage;
+        let id = save(&conn, &[call("custom", "m", CallStatus::Ok, usage)]);
+        let unpriced = bill(&conn, id);
+        assert!(!unpriced.complete);
+        assert!(unpriced.models[0].missing_price);
+        assert_eq!(summary(&conn).all.unknown_calls, 2);
+    }
+
+    #[test]
+    fn listed_entries_carry_the_same_total_as_their_bill() {
+        let conn = setup_conn();
+        let priced = save(&conn, &[speech(18), chat(CallStatus::Ok)]);
+        let partly = save(&conn, &[speech(10), chat(CallStatus::Unfinished)]);
+        insert_entry(&conn, 100, "old", None);
+        let old = conn.last_insert_rowid();
+        insert_entry(&conn, 100, "old, retried", None);
+        let retried = conn.last_insert_rowid();
+        HistoryManager::insert_calls_with_conn(&conn, Some(retried), &[speech(10)], &[]).unwrap();
+
+        let listed = HistoryManager::query_entries_with_conn(&conn, None, Some(10), None, None)
+            .unwrap()
+            .entries;
+        let cost = |id| listed.iter().find(|e| e.id == id).unwrap().cost.clone();
+        for (id, cost_nano, complete) in [
+            (priced, 3_600_000 + 296_800, true),
+            (partly, 2_000_000, false),
+            (retried, 2_000_000, false),
+        ] {
+            assert_eq!(
+                cost(id),
+                Some(EntryCost {
+                    cost_nano,
+                    complete
+                })
+            );
+            let bill = bill(&conn, id);
+            assert_eq!((bill.cost_nano, bill.complete), (cost_nano, complete));
+        }
+        assert_eq!(cost(old), None);
+    }
+
+    #[test]
+    fn local_and_refused_calls_cost_nothing() {
+        let conn = setup_conn();
+        let none = CallUsage::default();
+        let id = save(
+            &conn,
+            &[
+                call("local", "whisper", CallStatus::Ok, none),
+                call("stepfun", "stepaudio-2.5-asr", CallStatus::Refused, none),
+            ],
+        );
+        let bill = bill(&conn, id);
+        assert!(bill.complete);
+        assert_eq!(bill.cost_nano, 0);
+    }
+
+    #[test]
+    fn changing_a_price_leaves_saved_calls_alone() {
+        let conn = setup_conn();
+        let id = save(&conn, &[speech(10)]);
+        let doubled = [ModelPrice {
+            kind: CallKind::Asr,
+            provider: "dashscope".into(),
+            model: "qwen-audio-4-asr".into(),
+            price: billing::Price::Duration {
+                per_hour: 1_440_000_000,
+            },
+        }];
+        HistoryManager::insert_calls_with_conn(&conn, None, &[speech(10)], &doubled).unwrap();
+        assert_eq!(bill(&conn, id).cost_nano, 2_000_000);
+        assert_eq!(summary(&conn).all.cost_nano, 2_000_000 + 4_000_000);
+        let price: String = conn
+            .query_row(
+                "SELECT price FROM model_calls WHERE entry_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(price, r#"{"unit":"duration","per_hour":720000000}"#);
+    }
+
+    #[test]
+    fn deleting_history_keeps_the_totals() {
+        let conn = setup_conn();
+        save(&conn, &[speech(10), chat(CallStatus::Ok)]);
+        let before = summary(&conn);
+        conn.execute("DELETE FROM transcription_history", [])
+            .unwrap();
+        assert_eq!(summary(&conn), before);
+    }
+
+    #[test]
+    fn an_interrupted_save_leaves_nothing_behind() {
+        let mut conn = setup_conn();
+        let tx = conn.transaction().unwrap();
+        save(&tx, &[speech(10)]);
+        drop(tx);
+        assert_eq!(summary(&conn).all, CostTotal::default());
+        let entries: i64 = conn
+            .query_row("SELECT COUNT(*) FROM transcription_history", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(entries, 0);
+    }
+
+    #[test]
+    fn entries_from_before_billing_stay_incomplete_after_a_retry() {
+        let conn = setup_conn();
+        insert_entry(&conn, 100, "old", None);
+        let id = conn.last_insert_rowid();
+        assert!(!bill(&conn, id).complete);
+        HistoryManager::insert_calls_with_conn(&conn, Some(id), &[speech(10)], &[]).unwrap();
+        let bill = bill(&conn, id);
+        assert!(!bill.complete);
+        assert_eq!(bill.cost_nano, 2_000_000);
+    }
+
+    /// Migrates a copy of a real database and checks that nothing already in
+    /// it changed. Never point it at the live file:
+    /// `SAYSO_DB_COPY=/tmp/copy.db cargo test --lib migrates_a_copy -- --ignored`.
+    #[test]
+    #[ignore]
+    fn migrates_a_copy_of_a_real_database() {
+        let Ok(path) = std::env::var("SAYSO_DB_COPY") else {
+            return;
+        };
+        let mut conn = Connection::open(path).unwrap();
+        let dump = |conn: &Connection, sql: &str| -> Vec<Vec<Value>> {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let columns = stmt.column_count();
+            stmt.query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let stored = conn
+            .prepare("SELECT * FROM transcription_history")
+            .unwrap()
+            .column_names()
+            .join(", ");
+        let history = format!("SELECT {stored} FROM transcription_history ORDER BY id");
+        let usage = "SELECT day, mode, sessions, chars, audio_ms FROM usage_daily ORDER BY 1, 2";
+        let before = (dump(&conn, &history), dump(&conn, usage));
+        Migrations::new(MIGRATIONS.to_vec())
+            .to_latest(&mut conn)
+            .unwrap();
+        assert!(before == (dump(&conn, &history), dump(&conn, usage)));
+        assert_eq!(summary(&conn).all, CostTotal::default());
+        println!(
+            "unchanged: {} history rows, {} usage rows",
+            before.0.len(),
+            before.1.len()
+        );
     }
 }

@@ -10,7 +10,10 @@
 //! - Qwen3-ASR (`qwen3-asr-flash`) takes them as context in a system message.
 //!   https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference
 
-use super::{dedup_terms, encode_wav, split_for_upload, usage_from_value, AsrError, Recognized};
+use super::{
+    dedup_terms, encode_wav, send_logged, split_for_upload, usage_from_value, AsrError, Recognized,
+};
+use crate::call_log::CallLog;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -168,6 +171,10 @@ fn build_qwen3_body(req: &DashScopeAsrRequest, wav_base64: &str) -> Value {
     })
 }
 
+/// Error message `qwen-audio-4-asr` sends, with HTTP 400, for audio without
+/// speech. Qwen3-ASR answers the same audio with an empty transcript.
+const NO_WORDS: &str = "ASR_RESPONSE_HAVE_NO_WORDS";
+
 /// Extract recognized text, or a structured error, from a response body.
 pub fn parse_response(status: u16, body: &str) -> Result<Recognized, AsrError> {
     let value: Value = serde_json::from_str(body).map_err(|_| {
@@ -195,6 +202,14 @@ pub fn parse_response(status: u16, body: &str) -> Result<Recognized, AsrError> {
             .and_then(Value::as_str)
             .unwrap_or("request failed")
             .to_string();
+        // Silence is a result, not a failure: one silent chunk must not
+        // discard the rest of a long recording.
+        if message.contains(NO_WORDS) {
+            return Ok(Recognized {
+                text: String::new(),
+                usage: usage_from_value(&value),
+            });
+        }
         return Err(AsrError::Http {
             status,
             code: error_code,
@@ -239,6 +254,7 @@ async fn transcribe_chunk(
     client: &reqwest::Client,
     req: &DashScopeAsrRequest,
     samples: &[f32],
+    log: &CallLog,
 ) -> Result<Recognized, AsrError> {
     let wav = encode_wav(samples)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(wav);
@@ -249,31 +265,26 @@ async fn transcribe_chunk(
         )));
     }
     let body = build_request_body(req, &b64);
-    let response = client
+    let request = client
         .post(generation_url(&req.endpoint))
         .bearer_auth(&req.api_key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| {
-            AsrError::Network(if e.is_timeout() {
-                "timed out".into()
-            } else {
-                e.without_url().to_string()
-            })
-        })?;
-    let status = response.status().as_u16();
-    let text = response
-        .text()
-        .await
-        .map_err(|e| AsrError::Network(e.without_url().to_string()))?;
-    parse_response(status, &text)
+        .json(&body);
+    send_logged(
+        log,
+        PROVIDER_ID,
+        &req.model,
+        samples.len(),
+        request,
+        parse_response,
+    )
+    .await
 }
 
 /// Recognize a whole recording, splitting it when it exceeds the upload limit.
 pub async fn transcribe(
     req: &DashScopeAsrRequest,
     samples: &[f32],
+    log: &CallLog,
 ) -> Result<Recognized, AsrError> {
     if req.api_key.trim().is_empty() {
         return Err(AsrError::NotConfigured("missing API key".into()));
@@ -290,7 +301,7 @@ pub async fn transcribe(
 
     let mut parts = Vec::new();
     for chunk in split_for_upload(samples, MAX_CHUNK_SECS, 10.0) {
-        parts.push(transcribe_chunk(&client, req, chunk).await?);
+        parts.push(transcribe_chunk(&client, req, chunk, log).await?);
     }
     Ok(Recognized::join(parts))
 }
@@ -525,7 +536,11 @@ mod tests {
         }
         let mut req = request();
         req.api_key = "sk-sayso-invalid-key".into();
-        let result = tauri::async_runtime::block_on(transcribe(&req, &vec![0.0; 16_000]));
+        let result = tauri::async_runtime::block_on(transcribe(
+            &req,
+            &vec![0.0; 16_000],
+            &CallLog::default(),
+        ));
         match result {
             Err(AsrError::Http { status, code, .. }) => {
                 assert!(status == 401 || status == 403, "status {status}");
@@ -539,7 +554,8 @@ mod tests {
     fn missing_key_is_not_configured() {
         let mut req = request();
         req.api_key = " ".into();
-        let result = tauri::async_runtime::block_on(transcribe(&req, &[0.0; 160]));
+        let result =
+            tauri::async_runtime::block_on(transcribe(&req, &[0.0; 160], &CallLog::default()));
         assert!(matches!(result, Err(AsrError::NotConfigured(_))));
     }
 }

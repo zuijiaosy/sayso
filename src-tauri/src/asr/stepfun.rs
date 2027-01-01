@@ -12,9 +12,10 @@
 //! Docs: https://platform.stepfun.com/docs/zh/api-reference/audio/transcriptions
 
 use super::{
-    dedup_terms, encode_wav, parse_transcription_response, split_for_upload, transcriptions_url,
-    AsrError, Recognized,
+    dedup_terms, encode_wav, parse_transcription_response, send_logged, split_for_upload,
+    transcriptions_url, AsrError, Recognized,
 };
+use crate::call_log::CallLog;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -69,7 +70,9 @@ async fn send_chunk(
     client: &reqwest::Client,
     req: &StepFunAsrRequest,
     wav: Vec<u8>,
+    samples: usize,
     include_hotwords: bool,
+    log: &CallLog,
 ) -> Result<Recognized, AsrError> {
     let mut form = reqwest::multipart::Form::new();
     for (key, value) in form_text_fields(req, include_hotwords) {
@@ -81,45 +84,44 @@ async fn send_chunk(
         .map_err(|e| AsrError::Encode(e.to_string()))?;
     form = form.part("file", file);
 
-    let response = client
+    let request = client
         .post(transcriptions_url(&req.endpoint))
         .bearer_auth(&req.api_key)
-        .multipart(form)
-        .send()
-        .await
-        .map_err(|e| {
-            AsrError::Network(if e.is_timeout() {
-                "timed out".into()
-            } else {
-                e.without_url().to_string()
-            })
-        })?;
-    let status = response.status().as_u16();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| AsrError::Network(e.without_url().to_string()))?;
-    parse_transcription_response(status, &body)
+        .multipart(form);
+    send_logged(
+        log,
+        PROVIDER_ID,
+        &req.model,
+        samples,
+        request,
+        parse_transcription_response,
+    )
+    .await
 }
 
 async fn transcribe_chunk(
     client: &reqwest::Client,
     req: &StepFunAsrRequest,
     samples: &[f32],
+    log: &CallLog,
 ) -> Result<Recognized, AsrError> {
     let wav = encode_wav(samples)?;
     let with_hotwords = !req.hotwords.is_empty() && !HOTWORDS_REJECTED.load(Ordering::Relaxed);
-    match send_chunk(client, req, wav.clone(), with_hotwords).await {
+    match send_chunk(client, req, wav.clone(), samples.len(), with_hotwords, log).await {
         Err(AsrError::Http { status: 400, .. }) if with_hotwords => {
             log::warn!("StepAudio ASR rejected the request with hotwords; retrying without them");
             HOTWORDS_REJECTED.store(true, Ordering::Relaxed);
-            send_chunk(client, req, wav, false).await
+            send_chunk(client, req, wav, samples.len(), false, log).await
         }
         other => other,
     }
 }
 
-pub async fn transcribe(req: &StepFunAsrRequest, samples: &[f32]) -> Result<Recognized, AsrError> {
+pub async fn transcribe(
+    req: &StepFunAsrRequest,
+    samples: &[f32],
+    log: &CallLog,
+) -> Result<Recognized, AsrError> {
     if req.api_key.trim().is_empty() {
         return Err(AsrError::NotConfigured("missing API key".into()));
     }
@@ -137,7 +139,7 @@ pub async fn transcribe(req: &StepFunAsrRequest, samples: &[f32]) -> Result<Reco
     let results = futures_util::future::join_all(
         chunks
             .into_iter()
-            .map(|chunk| transcribe_chunk(&client, req, chunk)),
+            .map(|chunk| transcribe_chunk(&client, req, chunk, log)),
     )
     .await;
     let parts = results.into_iter().collect::<Result<Vec<_>, _>>()?;
@@ -226,7 +228,11 @@ mod tests {
         }
         let mut req = request();
         req.api_key = "sayso-invalid-key".into();
-        let result = tauri::async_runtime::block_on(transcribe(&req, &vec![0.0; 16_000]));
+        let result = tauri::async_runtime::block_on(transcribe(
+            &req,
+            &vec![0.0; 16_000],
+            &CallLog::default(),
+        ));
         match result {
             Err(AsrError::Http { status, .. }) => {
                 assert!(status == 401 || status == 403, "status {status}")

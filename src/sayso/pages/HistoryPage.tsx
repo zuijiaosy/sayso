@@ -16,6 +16,7 @@ import {
   type SessionMode,
 } from "@/bindings";
 import { Button } from "@/components/ui/Button";
+import { useCostFormat } from "../cost";
 import { ProviderIcon, useProviderNames } from "../ProviderIcon";
 import { Chip, Page, Segmented, TextInput } from "../ui";
 import { HistoryDetailsModal } from "./HistoryDetailsModal";
@@ -67,6 +68,24 @@ const RouteIcons: React.FC<{ entry: HistoryEntry }> = ({ entry }) => {
           title={describe(entry.llm.provider, entry.llm.model, "llm")}
         />
       )}
+    </span>
+  );
+};
+
+/** What the entry cost in total. Blank for entries from before billing. */
+const EntryCost: React.FC<{ cost: HistoryEntry["cost"] }> = ({ cost }) => {
+  const { t } = useTranslation();
+  const { money } = useCostFormat();
+  if (!cost) return null;
+  const amount = money(cost.cost_nano, 6);
+  return (
+    // Sits where the row's buttons are and gives way to them on hover.
+    <span className="pointer-events-none absolute end-0 top-0.5 whitespace-nowrap text-[12px] tabular-nums text-muted transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
+      {cost.complete
+        ? amount
+        : cost.cost_nano > 0
+          ? t("sayso.cost.atLeast", { amount })
+          : t("sayso.cost.unknown")}
     </span>
   );
 };
@@ -132,42 +151,45 @@ const EntryRow: React.FC<{ entry: HistoryEntry; showMode: boolean }> = ({
           </span>
         )}
       </div>
-      <div className="shrink-0 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
-        <Button
-          variant="ghost"
-          size="sm"
-          title={t("sayso.history.details")}
-          aria-label={t("sayso.history.details")}
-          onClick={() => setDetailsOpen(true)}
-        >
-          <Info size={14} />
-        </Button>
-        {text.trim() && (
+      <div className="relative shrink-0">
+        <EntryCost cost={entry.cost} />
+        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
           <Button
             variant="ghost"
             size="sm"
-            title={t("sayso.history.copy")}
-            aria-label={t("sayso.history.copy")}
+            title={t("sayso.history.details")}
+            aria-label={t("sayso.history.details")}
+            onClick={() => setDetailsOpen(true)}
+          >
+            <Info size={14} />
+          </Button>
+          {text.trim() && (
+            <Button
+              variant="ghost"
+              size="sm"
+              title={t("sayso.history.copy")}
+              aria-label={t("sayso.history.copy")}
+              onClick={async () => {
+                await writeText(text);
+                toast.success(t("sayso.common.copied"));
+              }}
+            >
+              <Copy size={14} />
+            </Button>
+          )}
+          <Button
+            variant="danger-ghost"
+            size="sm"
+            title={t("sayso.common.delete")}
+            aria-label={t("sayso.common.delete")}
             onClick={async () => {
-              await writeText(text);
-              toast.success(t("sayso.common.copied"));
+              const result = await commands.deleteHistoryEntry(entry.id);
+              if (result.status === "error") toast.error(result.error);
             }}
           >
-            <Copy size={14} />
+            <Trash2 size={14} />
           </Button>
-        )}
-        <Button
-          variant="danger-ghost"
-          size="sm"
-          title={t("sayso.common.delete")}
-          aria-label={t("sayso.common.delete")}
-          onClick={async () => {
-            const result = await commands.deleteHistoryEntry(entry.id);
-            if (result.status === "error") toast.error(result.error);
-          }}
-        >
-          <Trash2 size={14} />
-        </Button>
+        </div>
       </div>
       <HistoryDetailsModal
         entry={entry}

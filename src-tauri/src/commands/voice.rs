@@ -1,6 +1,7 @@
 //! Commands for Sayso dictate / translate sessions.
 
 use crate::actions::{paste_and_finish, run_text_model, show_translation_failure, PasteOwner};
+use crate::managers::history::{CallSession, HistoryManager};
 use crate::settings::{
     get_settings, write_settings, AsrProviderKind, CloudAsrProvider, DashScopeAsrSettings,
     DictationPostMode, DictionaryEntry, GlmAsrSettings, StepFunAsrSettings,
@@ -14,6 +15,7 @@ use crate::voice::{
 use crate::TranscriptionCoordinator;
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_specta::Event as _;
@@ -100,7 +102,9 @@ pub async fn retry_failed_translation(app: AppHandle) -> Result<(), String> {
     )
     .expect("translation always has a prompt");
 
-    match run_text_model(&settings, &system_prompt, &failure.source_text).await {
+    let calls = CallSession::new(&app.state::<Arc<HistoryManager>>(), None);
+    let result = run_text_model(&settings, &system_prompt, &failure.source_text, calls.log()).await;
+    match result {
         Ok(translated) => {
             paste_and_finish(&app, translated.text, None, owner);
             Ok(())
@@ -347,7 +351,8 @@ pub async fn test_cloud_asr(app: AppHandle) -> Result<u32, String> {
     let settings = get_settings(&app);
     let started = std::time::Instant::now();
     let silence = vec![0.0f32; crate::asr::SAMPLE_RATE as usize];
-    crate::asr::transcribe_cloud(&settings, &silence)
+    let calls = CallSession::new(&app.state::<Arc<HistoryManager>>(), None);
+    crate::asr::transcribe_cloud(&settings, &silence, calls.log())
         .await
         .map_err(|e| e.to_string())?;
     Ok(started.elapsed().as_millis().min(u32::MAX as u128) as u32)
@@ -523,10 +528,12 @@ pub async fn import_sense_voice_model(app: AppHandle, path: String) -> Result<()
 #[specta::specta]
 pub async fn test_text_model(app: AppHandle) -> Result<String, String> {
     let settings = get_settings(&app);
+    let calls = CallSession::new(&app.state::<Arc<HistoryManager>>(), None);
     run_text_model(
         &settings,
         "You are a connectivity check. Reply with exactly: OK",
         "ping",
+        calls.log(),
     )
     .await
     .map(|out| out.text)

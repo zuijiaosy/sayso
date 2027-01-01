@@ -6,6 +6,7 @@ import { Share2 } from "lucide-react";
 import { commands, events, type SessionMode, type UsageDay } from "@/bindings";
 import { Button } from "@/components/ui/Button";
 import { Page, Segmented } from "../ui";
+import { UsageCosts } from "./UsageCosts";
 
 /** Typing speed the "faster than typing" figure is measured against. */
 export const TYPING_BASELINE_CPM = 40;
@@ -405,6 +406,8 @@ export const UsagePage: React.FC = () => {
             <span>{t("sayso.usage.more")}</span>
           </div>
         </div>
+
+        <UsageCosts weekStart={startOfWeek(new Date())} />
       </div>
     </Page>
   );

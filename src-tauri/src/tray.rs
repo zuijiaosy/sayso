@@ -686,6 +686,7 @@ mod tests {
             audio_ms: 0,
             asr: None,
             llm: None,
+            cost: None,
         }
     }
 

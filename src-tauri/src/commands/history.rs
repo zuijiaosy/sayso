@@ -1,6 +1,7 @@
 use crate::actions::process_transcription_output;
+use crate::billing::CallKind;
 use crate::managers::{
-    history::{HistoryManager, PaginatedHistory, UsageDay},
+    history::{BillingSummary, CallSession, EntryBill, HistoryManager, PaginatedHistory, UsageDay},
     transcription::TranscriptionManager,
 };
 use crate::trace::{elapsed_ms, AsrTrace, LOCAL_ASR_PROVIDER};
@@ -34,6 +35,30 @@ pub async fn get_usage_days(
 ) -> Result<Vec<UsageDay>, String> {
     history_manager
         .get_usage_days(mode)
+        .map_err(|e| e.to_string())
+}
+
+/// What one history entry cost, per model.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_entry_bill(
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+) -> Result<EntryBill, String> {
+    history_manager
+        .get_entry_bill(id)
+        .map_err(|e| e.to_string())
+}
+
+/// Cost totals backing the Usage page.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_billing_summary(
+    history_manager: State<'_, Arc<HistoryManager>>,
+    week_start: i64,
+) -> Result<BillingSummary, String> {
+    history_manager
+        .get_billing_summary(week_start)
         .map_err(|e| e.to_string())
 }
 
@@ -107,10 +132,12 @@ pub async fn retry_history_entry_transcription(
     // Recognize with the same engine a new recording would use, so the
     // recorded route matches what actually ran.
     let settings = crate::settings::get_settings(&app);
+    // A retry is billed again, so its calls are added to the entry's.
+    let calls = CallSession::new(&history_manager, Some(id));
     let started = std::time::Instant::now();
     let (transcription, mut asr) =
         if settings.asr_provider == crate::settings::AsrProviderKind::Cloud {
-            let cloud = crate::asr::transcribe_cloud(&settings, &samples)
+            let cloud = crate::asr::transcribe_cloud(&settings, &samples, calls.log())
                 .await
                 .map_err(|e| e.to_string())?;
             let trace = AsrTrace {
@@ -139,6 +166,11 @@ pub async fn retry_history_entry_transcription(
             (text, trace)
         };
     asr.ms = Some(elapsed_ms(started));
+    if asr.provider == LOCAL_ASR_PROVIDER {
+        calls
+            .log()
+            .local(CallKind::Asr, &asr.provider, asr.model.as_deref(), asr.ms);
+    }
 
     if crate::actions::is_blank_transcription(&transcription) {
         return Err("Recording contains no speech".to_string());
@@ -151,6 +183,7 @@ pub async fn retry_history_entry_transcription(
         &transcription,
         crate::voice::SessionMode::Dictate,
         &settings.translate_target_language,
+        calls.log(),
     )
     .await
     {
@@ -169,6 +202,7 @@ pub async fn retry_history_entry_transcription(
             post_process_prompt,
             Some(asr),
             llm,
+            calls.log(),
         )
         .map(|_| ())
         .map_err(|e| e.to_string())

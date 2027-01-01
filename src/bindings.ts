@@ -1090,6 +1090,48 @@ async getUsageDays(mode: SessionMode | null) : Promise<Result<UsageDay[], string
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * What one history entry cost, per model.
+ */
+async getEntryBill(id: number) : Promise<Result<EntryBill, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_entry_bill", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Cost totals backing the Usage page.
+ */
+async getBillingSummary(weekStart: number) : Promise<Result<BillingSummary, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_billing_summary", { weekStart }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getModelPrices() : Promise<Result<PriceRow[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_model_prices") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Set a model's price, or go back to the built-in one (or to none) with
+ * `price: None`. Only calls made from now on use it.
+ */
+async setModelPrice(kind: CallKind, provider: string, model: string, price: Price | null) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_model_price", { kind, provider, model, price }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async toggleHistoryEntrySaved(id: number) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("toggle_history_entry_saved", { id }) };
@@ -1158,12 +1200,14 @@ async isLaptop() : Promise<Result<boolean, string>> {
 
 
 export const events = __makeEvents__<{
+billingChangedEvent: BillingChangedEvent,
 historyUpdatePayload: HistoryUpdatePayload,
 sessionModeEvent: SessionModeEvent,
 streamPhaseEvent: StreamPhaseEvent,
 streamTextEvent: StreamTextEvent,
 translationFailedEvent: TranslationFailedEvent
 }>({
+billingChangedEvent: "billing-changed-event",
 historyUpdatePayload: "history-update-payload",
 sessionModeEvent: "session-mode-event",
 streamPhaseEvent: "stream-phase-event",
@@ -1274,7 +1318,11 @@ asr_provider?: AsrProviderKind; cloud_asr_provider?: CloudAsrProvider; dashscope
 /**
  * API keys for cloud ASR providers, keyed by provider id.
  */
-asr_api_keys?: SecretMap }
+asr_api_keys?: SecretMap; 
+/**
+ * Prices the user set. Built-in prices live in `billing.rs`.
+ */
+model_prices?: ModelPrice[] }
 /**
  * Which engine turns speech into text.
  */
@@ -1291,15 +1339,15 @@ export type AsrProviderKind =
 /**
  * The speech recognizer that produced the raw transcript.
  */
-export type AsrTrace = {
+export type AsrTrace = { 
 /**
  * `"local"` or a cloud vendor id (`dashscope`, `glm`, `stepfun`).
  */
-provider: string;
+provider: string; 
 /**
  * Local model id or cloud model name.
  */
-model: string | null; usage: TokenUsage | null;
+model: string | null; usage: TokenUsage | null; 
 /**
  * Wall-clock recognition time.
  */
@@ -1307,7 +1355,17 @@ ms: number | null }
 export type AudioDevice = { index: string; name: string; is_default: boolean }
 export type AutoSubmitKey = "enter" | "ctrl_enter" | "cmd_enter"
 export type AvailableAccelerators = { transcribe: string[]; ort: string[]; gpu_devices: GpuDeviceOption[] }
+/**
+ * Calls were saved without a history entry changing.
+ */
+export type BillingChangedEvent = Record<string, never>
+export type BillingSummary = { week: CostTotal; all: CostTotal; 
+/**
+ * Time of the first recorded call, in Unix seconds.
+ */
+since: number | null; models: ModelCost[] }
 export type BindingResponse = { success: boolean; binding: ShortcutBinding | null; error: string | null }
+export type CallKind = "asr" | "llm"
 export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
 /**
  * Cloud speech recognition vendors.
@@ -1325,6 +1383,7 @@ export type CloudAsrProvider =
  * StepFun (阶跃星辰) StepAudio ASR.
  */
 "stepfun"
+export type CostTotal = { cost_nano: number; unknown_calls: number }
 export type CustomSounds = { start: boolean; stop: boolean }
 /**
  * Settings for the DashScope Qwen-ASR provider. The API key is stored in
@@ -1398,6 +1457,22 @@ export type EngineType =
  */
 "TranscribeCpp" | "Parakeet" | "Moonshine" | "MoonshineStreaming" | "SenseVoice" | "GigaAM" | "Canary" | "Cohere"
 /**
+ * What one history entry cost.
+ */
+export type EntryBill = { models: ModelCost[]; cost_nano: number; 
+/**
+ * False when a call has no known cost, or the entry predates billing.
+ */
+complete: boolean }
+/**
+ * What an entry cost in total, over the speech and text models.
+ */
+export type EntryCost = { cost_nano: number; 
+/**
+ * False when part of the cost is unknown and so missing from `cost_nano`.
+ */
+complete: boolean }
+/**
  * A translation that could not be completed. Kept so the overlay can offer
  * retry / copy instead of silently pasting untranslated text.
  */
@@ -1439,16 +1514,20 @@ export type HistoryEntry = { id: number;
  * Empty once the recording has been cleaned up. The text is kept forever;
  * only the WAV is pruned, so an entry with no file name cannot be retried.
  */
-file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; post_process_requested: boolean; mode: SessionMode; audio_ms: number;
+file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; post_process_requested: boolean; mode: SessionMode; audio_ms: number; 
 /**
  * Recognizer that produced `transcription_text`. `None` for entries
  * saved before this was recorded.
  */
-asr: AsrTrace | null;
+asr: AsrTrace | null; 
 /**
  * Text model that produced `post_processed_text`, when one did.
  */
-llm: LlmTrace | null }
+llm: LlmTrace | null; 
+/**
+ * `None` for entries saved before billing was recorded.
+ */
+cost: EntryCost | null }
 export type HistoryUpdatePayload = { action: "added"; entry: HistoryEntry } | { action: "updated"; entry: HistoryEntry } | { action: "deleted"; id: number } | { action: "toggled"; id: number }
 /**
  * Result of changing keyboard implementation
@@ -1469,7 +1548,7 @@ export type LLMPrompt = { id: string; name: string; prompt: string }
  * The text model that polished or translated the transcript. Only present
  * when its output is what got inserted.
  */
-export type LlmTrace = {
+export type LlmTrace = { 
 /**
  * A post-processing provider id (`deepseek`, `openai`, `custom`, …).
  */
@@ -1479,8 +1558,40 @@ export type LogLevel = "trace" | "debug" | "info" | "warn" | "error"
  * A macOS privacy permission Sayso asks for.
  */
 export type MacPermission = "accessibility" | "microphone" | "input_monitoring"
+/**
+ * Everything one entry (or all time) spent on one model.
+ */
+export type ModelCost = { kind: CallKind; provider: string; model: string; local: boolean; calls: number; 
+/**
+ * Calls whose result was not used: refused, cut off, or unusable.
+ */
+failed_calls: number; 
+/**
+ * Calls with no known cost, left out of `cost_nano`.
+ */
+unknown_calls: number; 
+/**
+ * Some of the unknown calls are unknown because the model has no price.
+ */
+missing_price: boolean; 
+/**
+ * Charged by token; a vendor may report seconds as well.
+ */
+billed_by_tokens: boolean; seconds: number | null; seconds_estimated: boolean; input_tokens: number | null; cached_tokens: number | null; output_tokens: number | null; 
+/**
+ * Time spent in all answered calls together, and per answered call.
+ */
+total_ms: number | null; average_ms: number | null; 
+/**
+ * Nano-yuan (1e-9 CNY).
+ */
+cost_nano: number }
 export type ModelInfo = { id: string; name: string; description: string; filename: string; source: ModelSource; size_mb: number; is_downloaded: boolean; is_downloading: boolean; partial_size: number; is_directory: boolean; engine_type: EngineType; accuracy_score: number; speed_score: number; supports_translation: boolean; is_recommended: boolean; supported_languages: string[]; supports_language_selection: boolean; is_custom: boolean; supports_streaming: boolean; supports_language_detection: boolean }
 export type ModelLoadStatus = { is_loaded: boolean; current_model: string | null }
+/**
+ * A price the user set for one model. Replaces the built-in one, if any.
+ */
+export type ModelPrice = { kind: CallKind; provider: string; model: string; price: Price }
 /**
  * Where a model comes from and how Handy obtains it — the routing discriminant
  * for downloading and on-disk resolution.
@@ -1517,8 +1628,41 @@ export type OverlayPosition = "top" | "bottom"
 export type OverlayStyle = "none" | "minimal" | "live"
 export type PaginatedHistory = { entries: HistoryEntry[]; has_more: boolean }
 export type PasteMethod = "ctrl_v" | "direct" | "none" | "shift_insert" | "ctrl_shift_v" | "external_script"
+/**
+ * When a peak price applies, in Beijing time and whole hours.
+ */
+export type PeakHours = { 
+/**
+ * Bit `h` is set when the hour starting at `h`:00 is peak.
+ */
+hours: number; 
+/**
+ * Saturday and Sunday are off-peak all day.
+ */
+weekdays_only: boolean }
 export type PermissionAccess = "allowed" | "denied" | "unknown"
 export type PostProcessProvider = { id: string; label: string; base_url: string; allow_base_url_edit?: boolean; models_endpoint?: string | null; supports_structured_output?: boolean }
+export type Price = 
+/**
+ * Nano-yuan per hour of audio.
+ */
+{ unit: "duration"; per_hour: number } | 
+/**
+ * `peak` replaces `rates` during `peak_hours`.
+ */
+{ unit: "tokens"; rates: TokenRates; peak: TokenRates | null; peak_hours?: PeakHours }
+/**
+ * One line of the price list.
+ */
+export type PriceRow = { kind: CallKind; provider: string; model: string; 
+/**
+ * The price in effect; `None` when the model has none yet.
+ */
+price: Price | null; 
+/**
+ * The default to go back to, for models that ship with one.
+ */
+built_in: Price | null; edited: boolean }
 export type RecordingRetentionPeriod = "never" | "preserve_limit" | "days_3" | "weeks_2" | "months_3"
 export type SecretMap = Partial<{ [key in string]: string }>
 export type SecureInputStatus = { 
@@ -1636,6 +1780,10 @@ export type StreamWorkKind = "transcribing" | "polishing"
  * and `Dark` force one of the two palettes Handy already ships.
  */
 export type Theme = "system" | "light" | "dark"
+/**
+ * Nano-yuan per million tokens.
+ */
+export type TokenRates = { input: number; cached: number; output: number }
 /**
  * Tokens a vendor reported for one request (or the sum over its chunks).
  */

@@ -1,0 +1,659 @@
+[
+  {
+    "vendor": "dashscope",
+    "model": "qwen-audio-4-asr",
+    "case": "0.6s",
+    "sent_ms": 600,
+    "status": 200,
+    "usage": {
+      "duration": 1,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "total_tokens": 0
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen-audio-4-asr",
+    "case": "1.4s",
+    "sent_ms": 1400,
+    "status": 200,
+    "usage": {
+      "duration": 1,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "total_tokens": 0
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen-audio-4-asr",
+    "case": "2.6s",
+    "sent_ms": 2600,
+    "status": 200,
+    "usage": {
+      "duration": 3,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "total_tokens": 0
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen-audio-4-asr",
+    "case": "10.5s",
+    "sent_ms": 10500,
+    "status": 200,
+    "usage": {
+      "duration": 11,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "total_tokens": 0
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen-audio-4-asr",
+    "case": "190s part 1",
+    "sent_ms": 176200,
+    "status": 200,
+    "usage": {
+      "duration": 176,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "total_tokens": 0
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen-audio-4-asr",
+    "case": "190s part 2",
+    "sent_ms": 13800,
+    "status": 200,
+    "usage": {
+      "duration": 14,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "total_tokens": 0
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen3-asr-flash",
+    "case": "0.6s",
+    "sent_ms": 600,
+    "status": 200,
+    "usage": {
+      "audio_tokens": 15,
+      "input_tokens": 15,
+      "input_tokens_details": {
+        "audio_tokens": 15,
+        "text_tokens": 0
+      },
+      "output_tokens": 10,
+      "output_tokens_details": {
+        "text_tokens": 10
+      },
+      "seconds": 0,
+      "total_tokens": 25
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen3-asr-flash",
+    "case": "1.4s",
+    "sent_ms": 1400,
+    "status": 200,
+    "usage": {
+      "audio_tokens": 35,
+      "input_tokens": 35,
+      "input_tokens_details": {
+        "audio_tokens": 35,
+        "text_tokens": 0
+      },
+      "output_tokens": 11,
+      "output_tokens_details": {
+        "text_tokens": 11
+      },
+      "seconds": 1,
+      "total_tokens": 46
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen3-asr-flash",
+    "case": "2.6s",
+    "sent_ms": 2600,
+    "status": 200,
+    "usage": {
+      "audio_tokens": 65,
+      "input_tokens": 65,
+      "input_tokens_details": {
+        "audio_tokens": 65,
+        "text_tokens": 0
+      },
+      "output_tokens": 13,
+      "output_tokens_details": {
+        "text_tokens": 13
+      },
+      "seconds": 2,
+      "total_tokens": 78
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen3-asr-flash",
+    "case": "10.5s",
+    "sent_ms": 10500,
+    "status": 200,
+    "usage": {
+      "audio_tokens": 262,
+      "input_tokens": 262,
+      "input_tokens_details": {
+        "audio_tokens": 262,
+        "text_tokens": 0
+      },
+      "output_tokens": 37,
+      "output_tokens_details": {
+        "text_tokens": 37
+      },
+      "seconds": 10,
+      "total_tokens": 299
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen3-asr-flash",
+    "case": "190s part 1",
+    "sent_ms": 176200,
+    "status": 200,
+    "usage": {
+      "audio_tokens": 4405,
+      "input_tokens": 4405,
+      "input_tokens_details": {
+        "audio_tokens": 4405,
+        "text_tokens": 0
+      },
+      "output_tokens": 539,
+      "output_tokens_details": {
+        "text_tokens": 539
+      },
+      "seconds": 176,
+      "total_tokens": 4944
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen3-asr-flash",
+    "case": "190s part 2",
+    "sent_ms": 13800,
+    "status": 200,
+    "usage": {
+      "audio_tokens": 345,
+      "input_tokens": 345,
+      "input_tokens_details": {
+        "audio_tokens": 345,
+        "text_tokens": 0
+      },
+      "output_tokens": 45,
+      "output_tokens_details": {
+        "text_tokens": 45
+      },
+      "seconds": 13,
+      "total_tokens": 390
+    }
+  },
+  {
+    "vendor": "stepfun",
+    "model": "stepaudio-2.5-asr",
+    "case": "0.6s",
+    "sent_ms": 600,
+    "status": 400,
+    "usage": null
+  },
+  {
+    "vendor": "stepfun",
+    "model": "stepaudio-2.5-asr",
+    "case": "1.4s",
+    "sent_ms": 1400,
+    "status": 200,
+    "usage": {
+      "type": "duration",
+      "seconds": 2
+    }
+  },
+  {
+    "vendor": "stepfun",
+    "model": "stepaudio-2.5-asr",
+    "case": "2.6s",
+    "sent_ms": 2600,
+    "status": 200,
+    "usage": {
+      "type": "duration",
+      "seconds": 3
+    }
+  },
+  {
+    "vendor": "stepfun",
+    "model": "stepaudio-2.5-asr",
+    "case": "10.5s",
+    "sent_ms": 10500,
+    "status": 200,
+    "usage": {
+      "type": "duration",
+      "seconds": 11
+    }
+  },
+  {
+    "vendor": "stepfun",
+    "model": "stepaudio-2.5-asr",
+    "case": "190s part 1",
+    "sent_ms": 176200,
+    "status": 200,
+    "usage": {
+      "type": "duration",
+      "seconds": 177
+    }
+  },
+  {
+    "vendor": "stepfun",
+    "model": "stepaudio-2.5-asr",
+    "case": "190s part 2",
+    "sent_ms": 13800,
+    "status": 200,
+    "usage": {
+      "type": "duration",
+      "seconds": 14
+    }
+  },
+  {
+    "vendor": "glm",
+    "model": "glm-asr-2512",
+    "case": "0.6s",
+    "sent_ms": 600,
+    "status": 200,
+    "usage": {
+      "completion_tokens": 5,
+      "prompt_tokens": 69,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "total_tokens": 74
+    }
+  },
+  {
+    "vendor": "glm",
+    "model": "glm-asr-2512",
+    "case": "1.4s",
+    "sent_ms": 1400,
+    "status": 200,
+    "usage": {
+      "completion_tokens": 4,
+      "prompt_tokens": 79,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "total_tokens": 83
+    }
+  },
+  {
+    "vendor": "glm",
+    "model": "glm-asr-2512",
+    "case": "2.6s",
+    "sent_ms": 2600,
+    "status": 200,
+    "usage": {
+      "completion_tokens": 7,
+      "prompt_tokens": 94,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "total_tokens": 101
+    }
+  },
+  {
+    "vendor": "glm",
+    "model": "glm-asr-2512",
+    "case": "10.5s",
+    "sent_ms": 10500,
+    "status": 200,
+    "usage": {
+      "completion_tokens": 27,
+      "prompt_tokens": 193,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "total_tokens": 220
+    }
+  },
+  {
+    "vendor": "glm",
+    "model": "glm-asr-2512",
+    "case": "40s part 1",
+    "sent_ms": 23650,
+    "status": 200,
+    "usage": {
+      "completion_tokens": 59,
+      "prompt_tokens": 357,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "total_tokens": 416
+    }
+  },
+  {
+    "vendor": "glm",
+    "model": "glm-asr-2512",
+    "case": "40s part 2",
+    "sent_ms": 16350,
+    "status": 200,
+    "usage": {
+      "completion_tokens": 41,
+      "prompt_tokens": 266,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "total_tokens": 307
+    }
+  },
+  {
+    "vendor": "deepseek",
+    "model": "deepseek-flash",
+    "case": "same prompt #1",
+    "sent_ms": null,
+    "status": 200,
+    "usage": {
+      "prompt_tokens": 888,
+      "completion_tokens": 9,
+      "total_tokens": 897,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "safety_tokens": 0
+      },
+      "prompt_cache_hit_tokens": 0,
+      "prompt_cache_miss_tokens": 888
+    }
+  },
+  {
+    "vendor": "deepseek",
+    "model": "deepseek-flash",
+    "case": "same prompt #2",
+    "sent_ms": null,
+    "status": 200,
+    "usage": {
+      "prompt_tokens": 888,
+      "completion_tokens": 9,
+      "total_tokens": 897,
+      "prompt_tokens_details": {
+        "cached_tokens": 640
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "safety_tokens": 0
+      },
+      "prompt_cache_hit_tokens": 640,
+      "prompt_cache_miss_tokens": 248
+    }
+  },
+  {
+    "vendor": "deepseek",
+    "model": "deepseek-flash",
+    "case": "same prompt #3",
+    "sent_ms": null,
+    "status": 200,
+    "usage": {
+      "prompt_tokens": 888,
+      "completion_tokens": 9,
+      "total_tokens": 897,
+      "prompt_tokens_details": {
+        "cached_tokens": 640
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "safety_tokens": 0
+      },
+      "prompt_cache_hit_tokens": 640,
+      "prompt_cache_miss_tokens": 248
+    }
+  },
+  {
+    "vendor": "deepseek",
+    "model": "deepseek-flash",
+    "case": "same prompt #4",
+    "sent_ms": null,
+    "status": 200,
+    "usage": {
+      "prompt_tokens": 888,
+      "completion_tokens": 9,
+      "total_tokens": 897,
+      "prompt_tokens_details": {
+        "cached_tokens": 640
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "safety_tokens": 0
+      },
+      "prompt_cache_hit_tokens": 640,
+      "prompt_cache_miss_tokens": 248
+    }
+  },
+  {
+    "vendor": "deepseek",
+    "model": "deepseek-flash",
+    "case": "same system prompt, new text",
+    "sent_ms": null,
+    "status": 200,
+    "usage": {
+      "prompt_tokens": 887,
+      "completion_tokens": 11,
+      "total_tokens": 898,
+      "prompt_tokens_details": {
+        "cached_tokens": 640
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "safety_tokens": 0
+      },
+      "prompt_cache_hit_tokens": 640,
+      "prompt_cache_miss_tokens": 247
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen3.8-flash",
+    "case": "same prompt #1",
+    "sent_ms": null,
+    "status": 200,
+    "usage": {
+      "prompt_tokens": 890,
+      "completion_tokens": 9,
+      "total_tokens": 899,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "text_tokens": 890
+      },
+      "completion_tokens_details": {
+        "text_tokens": 9
+      }
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen3.8-flash",
+    "case": "same prompt #2",
+    "sent_ms": null,
+    "status": 200,
+    "usage": {
+      "prompt_tokens": 890,
+      "completion_tokens": 9,
+      "total_tokens": 899,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "text_tokens": 890
+      },
+      "completion_tokens_details": {
+        "text_tokens": 9
+      }
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen3.8-flash",
+    "case": "same prompt #3",
+    "sent_ms": null,
+    "status": 200,
+    "usage": {
+      "prompt_tokens": 890,
+      "completion_tokens": 9,
+      "total_tokens": 899,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "text_tokens": 890
+      },
+      "completion_tokens_details": {
+        "text_tokens": 9
+      }
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen3.8-flash",
+    "case": "same prompt #4",
+    "sent_ms": null,
+    "status": 200,
+    "usage": {
+      "prompt_tokens": 890,
+      "completion_tokens": 9,
+      "total_tokens": 899,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "text_tokens": 890
+      },
+      "completion_tokens_details": {
+        "text_tokens": 9
+      }
+    }
+  },
+  {
+    "vendor": "dashscope",
+    "model": "qwen3.8-flash",
+    "case": "same system prompt, new text",
+    "sent_ms": null,
+    "status": 200,
+    "usage": {
+      "prompt_tokens": 888,
+      "completion_tokens": 8,
+      "total_tokens": 896,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "text_tokens": 888
+      },
+      "completion_tokens_details": {
+        "text_tokens": 8
+      }
+    }
+  },
+  {
+    "vendor": "custom",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+    "case": "same prompt #1",
+    "sent_ms": null,
+    "status": 200,
+    "usage": {
+      "prompt_tokens": 888,
+      "completion_tokens": 10,
+      "total_tokens": 898,
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "prompt_cache_hit_tokens": 0,
+      "prompt_cache_miss_tokens": 888
+    }
+  },
+  {
+    "vendor": "custom",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+    "case": "same prompt #2",
+    "sent_ms": null,
+    "status": 200,
+    "usage": {
+      "prompt_tokens": 888,
+      "completion_tokens": 9,
+      "total_tokens": 897,
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "prompt_cache_hit_tokens": 0,
+      "prompt_cache_miss_tokens": 888
+    }
+  },
+  {
+    "vendor": "custom",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+    "case": "same prompt #3",
+    "sent_ms": null,
+    "status": 200,
+    "usage": {
+      "prompt_tokens": 888,
+      "completion_tokens": 9,
+      "total_tokens": 897,
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "prompt_cache_hit_tokens": 0,
+      "prompt_cache_miss_tokens": 888
+    }
+  },
+  {
+    "vendor": "custom",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+    "case": "same prompt #4",
+    "sent_ms": null,
+    "status": 200,
+    "usage": {
+      "prompt_tokens": 888,
+      "completion_tokens": 10,
+      "total_tokens": 898,
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "prompt_cache_hit_tokens": 0,
+      "prompt_cache_miss_tokens": 888
+    }
+  },
+  {
+    "vendor": "custom",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+    "case": "same system prompt, new text",
+    "sent_ms": null,
+    "status": 200,
+    "usage": {
+      "prompt_tokens": 887,
+      "completion_tokens": 11,
+      "total_tokens": 898,
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "prompt_cache_hit_tokens": 0,
+      "prompt_cache_miss_tokens": 887
+    }
+  }
+]

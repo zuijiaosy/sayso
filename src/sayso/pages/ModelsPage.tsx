@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { toast } from "sonner";
 import {
   AudioLines,
+  Coins,
   FolderOpen,
   RefreshCw,
   RotateCcw,
@@ -38,6 +39,7 @@ import {
   TextInput,
 } from "../ui";
 import { ProviderIcon } from "../ProviderIcon";
+import { ModelPrices } from "./ModelPrices";
 
 export const SENSE_VOICE_ID = "sense-voice-int8";
 
@@ -794,7 +796,7 @@ const TextModelBody: React.FC = () => {
   );
 };
 
-type ModelsTab = "asr" | "text";
+type ModelsTab = "asr" | "text" | "prices";
 
 export const ModelsPage: React.FC = () => {
   const { t } = useTranslation();
@@ -837,9 +839,17 @@ export const ModelsPage: React.FC = () => {
             icon: <Sparkles size={20} />,
             description: t("sayso.models.text.description"),
           },
+          {
+            value: "prices",
+            label: t("sayso.prices.title"),
+            icon: <Coins size={20} />,
+            description: t("sayso.prices.description"),
+          },
         ]}
       >
-        {tab === "asr" ? (
+        {tab === "prices" ? (
+          <ModelPrices />
+        ) : tab === "asr" ? (
           <>
             <Row
               title={t("sayso.models.asr.mode")}

@@ -2,8 +2,10 @@
 use crate::apple_intelligence;
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
 use crate::audio_toolkit::{is_microphone_access_denied, is_no_input_device_error, VadPolicy};
+use crate::billing::CallKind;
+use crate::call_log::CallLog;
 use crate::managers::audio::AudioRecordingManager;
-use crate::managers::history::{HistoryManager, NewHistoryEntry};
+use crate::managers::history::{CallSession, HistoryManager, NewHistoryEntry};
 use crate::managers::model::ModelManager;
 use crate::managers::transcription::StreamWorkKind;
 use crate::managers::transcription::TranscriptionManager;
@@ -180,6 +182,20 @@ pub(crate) async fn run_text_model(
     settings: &AppSettings,
     system_prompt: &str,
     user_text: &str,
+    log: &CallLog,
+) -> Result<TextModelOutput, TextModelError> {
+    let result = request_text_model(settings, system_prompt, user_text, log).await;
+    if matches!(result, Err(TextModelError::InvalidOutput(_))) {
+        log.reject_last_reply();
+    }
+    result
+}
+
+async fn request_text_model(
+    settings: &AppSettings,
+    system_prompt: &str,
+    user_text: &str,
+    log: &CallLog,
 ) -> Result<TextModelOutput, TextModelError> {
     let started = Instant::now();
     let provider = settings
@@ -213,19 +229,22 @@ pub(crate) async fn run_text_model(
                 user_text,
                 token_limit,
             ) {
-                Ok(result) => crate::voice::clean_model_output(&result, user_text)
-                    .map(|text| TextModelOutput {
-                        text,
-                        // The "model" setting here is a token limit, not a name,
-                        // and the on-device model reports no usage.
-                        trace: LlmTrace {
-                            provider: provider.id.clone(),
-                            model: None,
-                            usage: None,
-                            ms: Some(elapsed_ms(started)),
-                        },
-                    })
-                    .map_err(|r| TextModelError::InvalidOutput(format!("{r:?}"))),
+                Ok(result) => {
+                    log.local(CallKind::Llm, &provider.id, None, Some(elapsed_ms(started)));
+                    crate::voice::clean_model_output(&result, user_text)
+                        .map(|text| TextModelOutput {
+                            text,
+                            // The "model" setting here is a token limit, not a name,
+                            // and the on-device model reports no usage.
+                            trace: LlmTrace {
+                                provider: provider.id.clone(),
+                                model: None,
+                                usage: None,
+                                ms: Some(elapsed_ms(started)),
+                            },
+                        })
+                        .map_err(|r| TextModelError::InvalidOutput(format!("{r:?}")))
+                }
                 Err(err) => Err(TextModelError::Request(err.to_string())),
             };
         }
@@ -291,6 +310,7 @@ pub(crate) async fn run_text_model(
         Some(system_prompt.to_string()),
         schema,
         disable_reasoning,
+        log,
     );
     let completion = match tokio::time::timeout(text_model_timeout(user_text), request).await {
         Err(_) => return Err(TextModelError::Request("timed out".into())),
@@ -415,6 +435,7 @@ pub(crate) async fn process_transcription_output(
     transcription: &str,
     mode: SessionMode,
     target_language: &str,
+    log: &CallLog,
 ) -> Result<ProcessedTranscription, FailedTranslation> {
     let settings = get_settings(app);
     let mut text = transcription.to_string();
@@ -454,7 +475,7 @@ pub(crate) async fn process_transcription_output(
             else {
                 return Ok(unchanged(text));
             };
-            match run_text_model(&settings, &system_prompt, &text).await {
+            match run_text_model(&settings, &system_prompt, &text, log).await {
                 Ok(processed) => Ok(ProcessedTranscription {
                     post_processed_text: Some(processed.text.clone()),
                     final_text: processed.text,
@@ -478,7 +499,7 @@ pub(crate) async fn process_transcription_output(
             let system_prompt =
                 crate::voice::build_system_prompt(&kind, &settings.dictionary, &text)
                     .expect("scene dictation always has a prompt");
-            match run_text_model(&settings, &system_prompt, &text).await {
+            match run_text_model(&settings, &system_prompt, &text, log).await {
                 Ok(processed) => Ok(ProcessedTranscription {
                     post_processed_text: Some(processed.text.clone()),
                     final_text: processed.text,
@@ -505,7 +526,7 @@ pub(crate) async fn process_transcription_output(
             let system_prompt =
                 crate::voice::build_system_prompt(&kind, &settings.dictionary, &text)
                     .expect("translation always has a prompt");
-            match run_text_model(&settings, &system_prompt, &text).await {
+            match run_text_model(&settings, &system_prompt, &text, log).await {
                 Ok(translated) => Ok(ProcessedTranscription {
                     post_processed_text: Some(translated.text.clone()),
                     final_text: translated.text,
@@ -872,6 +893,8 @@ impl ShortcutAction for TranscribeAction {
 
         tauri::async_runtime::spawn(async move {
             let _guard = FinishGuard(ah.clone(), Arc::clone(&tm));
+            // Saves what was billed even when this task returns early.
+            let calls = CallSession::new(&hm, None);
             debug!(
                 "Starting async transcription task for binding: {}",
                 binding_id
@@ -946,7 +969,7 @@ impl ShortcutAction for TranscribeAction {
                     let transcription_result = if uses_cloud_asr {
                         tm.cancel_stream();
                         match complete_unless_cancelled(
-                            crate::asr::transcribe_cloud(&asr_settings, &samples),
+                            crate::asr::transcribe_cloud(&asr_settings, &samples, calls.log()),
                             || rm.was_cancelled_since(cancel_generation),
                         )
                         .await
@@ -973,6 +996,14 @@ impl ShortcutAction for TranscribeAction {
                         }
                     };
                     asr_trace.ms = Some(elapsed_ms(transcription_time));
+                    if !uses_cloud_asr {
+                        calls.log().local(
+                            CallKind::Asr,
+                            &asr_trace.provider,
+                            asr_trace.model.as_deref(),
+                            asr_trace.ms,
+                        );
+                    }
 
                     // Await WAV save and verify
                     let wav_saved = match wav_handle.await {
@@ -1035,6 +1066,7 @@ impl ShortcutAction for TranscribeAction {
                                     &transcription,
                                     session_mode,
                                     &target_language,
+                                    calls.log(),
                                 ),
                                 || rm.was_cancelled_since(cancel_generation),
                             )
@@ -1057,17 +1089,20 @@ impl ShortcutAction for TranscribeAction {
                                 Ok(processed) => processed,
                                 Err(failure) => {
                                     if wav_saved {
-                                        if let Err(err) = hm.save_entry(NewHistoryEntry {
-                                            file_name,
-                                            transcription_text: transcription,
-                                            post_process_requested: true,
-                                            post_processed_text: None,
-                                            post_process_prompt: None,
-                                            mode: session_mode,
-                                            audio_ms,
-                                            asr: Some(asr_trace),
-                                            llm: None,
-                                        }) {
+                                        if let Err(err) = hm.save_entry(
+                                            NewHistoryEntry {
+                                                file_name,
+                                                transcription_text: transcription,
+                                                post_process_requested: true,
+                                                post_processed_text: None,
+                                                post_process_prompt: None,
+                                                mode: session_mode,
+                                                audio_ms,
+                                                asr: Some(asr_trace),
+                                                llm: None,
+                                            },
+                                            calls.log(),
+                                        ) {
                                             error!("Failed to save history entry: {}", err);
                                         }
                                     }
@@ -1078,17 +1113,22 @@ impl ShortcutAction for TranscribeAction {
 
                             // Save to history if WAV was saved
                             if wav_saved {
-                                if let Err(err) = hm.save_entry(NewHistoryEntry {
-                                    file_name,
-                                    transcription_text: transcription,
-                                    post_process_requested: processed.post_process_prompt.is_some(),
-                                    post_processed_text: processed.post_processed_text.clone(),
-                                    post_process_prompt: processed.post_process_prompt.clone(),
-                                    mode: session_mode,
-                                    audio_ms,
-                                    asr: Some(asr_trace),
-                                    llm: processed.llm.clone(),
-                                }) {
+                                if let Err(err) = hm.save_entry(
+                                    NewHistoryEntry {
+                                        file_name,
+                                        transcription_text: transcription,
+                                        post_process_requested: processed
+                                            .post_process_prompt
+                                            .is_some(),
+                                        post_processed_text: processed.post_processed_text.clone(),
+                                        post_process_prompt: processed.post_process_prompt.clone(),
+                                        mode: session_mode,
+                                        audio_ms,
+                                        asr: Some(asr_trace),
+                                        llm: processed.llm.clone(),
+                                    },
+                                    calls.log(),
+                                ) {
                                     error!("Failed to save history entry: {}", err);
                                 }
                             }
@@ -1121,17 +1161,20 @@ impl ShortcutAction for TranscribeAction {
                             let _ = ah.emit("transcription-error", err.to_string());
                             // Save entry with empty text so user can retry
                             if wav_saved {
-                                if let Err(save_err) = hm.save_entry(NewHistoryEntry {
-                                    file_name,
-                                    transcription_text: String::new(),
-                                    post_process_requested: uses_text_model,
-                                    post_processed_text: None,
-                                    post_process_prompt: None,
-                                    mode: session_mode,
-                                    audio_ms,
-                                    asr: Some(asr_trace),
-                                    llm: None,
-                                }) {
+                                if let Err(save_err) = hm.save_entry(
+                                    NewHistoryEntry {
+                                        file_name,
+                                        transcription_text: String::new(),
+                                        post_process_requested: uses_text_model,
+                                        post_processed_text: None,
+                                        post_process_prompt: None,
+                                        mode: session_mode,
+                                        audio_ms,
+                                        asr: Some(asr_trace),
+                                        llm: None,
+                                    },
+                                    calls.log(),
+                                ) {
                                     error!("Failed to save failed history entry: {}", save_err);
                                 }
                             }
@@ -1309,5 +1352,34 @@ mod tests {
         assert!(!should_use_streaming_overlay(OverlayStyle::Live, false));
         assert!(!should_use_streaming_overlay(OverlayStyle::Minimal, true));
         assert!(!should_use_streaming_overlay(OverlayStyle::None, true));
+    }
+
+    #[test]
+    fn a_rejected_reply_is_still_logged_with_its_usage() {
+        let url = crate::asr::tests::canned_server(vec![(
+            200,
+            r#"{"choices":[{"message":{"content":""}}],"usage":{"prompt_tokens":888,"completion_tokens":0}}"#,
+        )]);
+        let mut settings = crate::settings::get_default_settings();
+        settings.post_process_provider_id = "custom".into();
+        settings
+            .post_process_provider_mut("custom")
+            .unwrap()
+            .base_url = url;
+        settings
+            .post_process_models
+            .insert("custom".into(), "m".into());
+        let log = crate::call_log::CallLog::default();
+        let result = tauri::async_runtime::block_on(super::run_text_model(
+            &settings, "system", "hello", &log,
+        ));
+        assert!(matches!(
+            result,
+            Err(super::TextModelError::InvalidOutput(_))
+        ));
+        let calls = log.snapshot();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].status, crate::call_log::CallStatus::Rejected);
+        assert_eq!(calls[0].usage.input_tokens, Some(888));
     }
 }

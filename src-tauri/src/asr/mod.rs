@@ -7,6 +7,8 @@ pub mod dashscope;
 pub mod glm;
 pub mod stepfun;
 
+use crate::billing::{CallKind, CallUsage};
+use crate::call_log::CallLog;
 use crate::trace::TokenUsage;
 use std::io::Cursor;
 
@@ -45,15 +47,41 @@ pub struct CloudTranscription {
 /// Accepts both `input_tokens`/`output_tokens` (DashScope and most newer
 /// APIs) and OpenAI's `prompt_tokens`/`completion_tokens`.
 pub fn usage_from_value(value: &serde_json::Value) -> Option<TokenUsage> {
-    let usage = value.get("usage")?;
-    let read = |keys: [&str; 2]| {
-        keys.iter()
-            .find_map(|k| usage.get(*k).and_then(serde_json::Value::as_i64))
+    let usage = CallUsage::from_response(value);
+    TokenUsage::from_parts(usage.input_tokens, usage.output_tokens)
+}
+
+/// Send one chunk's request, parse the reply and log the call.
+async fn send_logged(
+    log: &CallLog,
+    provider: &str,
+    model: &str,
+    samples: usize,
+    request: reqwest::RequestBuilder,
+    parse: impl FnOnce(u16, &str) -> Result<Recognized, AsrError>,
+) -> Result<Recognized, AsrError> {
+    let call = log.start(CallKind::Asr, provider, model, false);
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(e) => {
+            // `without_url` consumes the error, so log the call first.
+            call.failed(&e);
+            return Err(AsrError::Network(if e.is_timeout() {
+                "timed out".into()
+            } else {
+                e.without_url().to_string()
+            }));
+        }
     };
-    TokenUsage::from_parts(
-        read(["input_tokens", "prompt_tokens"]),
-        read(["output_tokens", "completion_tokens"]),
-    )
+    let status = response.status().as_u16();
+    let body = response
+        .text()
+        .await
+        .map_err(|e| AsrError::Network(e.without_url().to_string()))?;
+    let result = parse(status, &body);
+    let sent_ms = samples as i64 * 1000 / i64::from(SAMPLE_RATE);
+    call.transcribed(status, &body, result.is_ok(), sent_ms);
+    result
 }
 
 /// The cloud vendor id and model name the current settings will use.
@@ -179,17 +207,18 @@ pub fn stepfun_request(settings: &crate::settings::AppSettings) -> stepfun::Step
 pub async fn transcribe_cloud(
     settings: &crate::settings::AppSettings,
     samples: &[f32],
+    log: &CallLog,
 ) -> Result<CloudTranscription, AsrError> {
     let (provider, model) = cloud_provider_and_model(settings);
     let recognized = match settings.cloud_asr_provider {
         crate::settings::CloudAsrProvider::Dashscope => {
-            dashscope::transcribe(&dashscope_request(settings), samples).await
+            dashscope::transcribe(&dashscope_request(settings), samples, log).await
         }
         crate::settings::CloudAsrProvider::Glm => {
-            glm::transcribe(&glm_request(settings), samples).await
+            glm::transcribe(&glm_request(settings), samples, log).await
         }
         crate::settings::CloudAsrProvider::Stepfun => {
-            stepfun::transcribe(&stepfun_request(settings), samples).await
+            stepfun::transcribe(&stepfun_request(settings), samples, log).await
         }
     }?;
     Ok(CloudTranscription {
@@ -354,7 +383,7 @@ pub fn join_segments(parts: &[String]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -475,6 +504,112 @@ mod tests {
                 output: 3
             })
         );
+    }
+
+    /// Answers one request per canned `(status, body)`, in order.
+    pub(crate) fn canned_server(replies: Vec<(u16, &'static str)>) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (status, body) in replies {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn split_recording_logs_each_chunk_even_when_a_later_one_fails() {
+        let endpoint = canned_server(vec![
+            (200, r#"{"text":"a","usage":{"duration":176}}"#),
+            (500, r#"{"message":"busy"}"#),
+        ]);
+        let request = dashscope::DashScopeAsrRequest {
+            endpoint,
+            api_key: "sk-test".into(),
+            model: "qwen-audio-4-asr".into(),
+            language: None,
+            terms: Vec::new(),
+        };
+        let log = CallLog::default();
+        let samples = vec![0.0; SAMPLE_RATE as usize * 190];
+        let result =
+            tauri::async_runtime::block_on(dashscope::transcribe(&request, &samples, &log));
+        assert!(result.is_err());
+        let calls = log.snapshot();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].status, crate::call_log::CallStatus::Ok);
+        assert_eq!(calls[0].usage.seconds, Some(176));
+        assert_eq!(calls[1].status, crate::call_log::CallStatus::Unfinished);
+    }
+
+    #[test]
+    fn a_silent_chunk_does_not_fail_the_recording() {
+        let silent = r#"{"code":"CLIENT_ERROR","message":"ASR_RESPONSE_HAVE_NO_WORDS"}"#;
+        let other = r#"{"code":"CLIENT_ERROR","message":"bad audio"}"#;
+        assert!(dashscope::parse_response(400, other).is_err());
+
+        let endpoint = canned_server(vec![
+            (200, r#"{"text":"a","usage":{"duration":176}}"#),
+            (400, silent),
+        ]);
+        let request = dashscope::DashScopeAsrRequest {
+            endpoint,
+            api_key: "sk-test".into(),
+            model: "qwen-audio-4-asr".into(),
+            language: None,
+            terms: Vec::new(),
+        };
+        let log = CallLog::default();
+        let samples = vec![0.0; SAMPLE_RATE as usize * 190];
+        let result =
+            tauri::async_runtime::block_on(dashscope::transcribe(&request, &samples, &log));
+        assert_eq!(result.unwrap().text, "a");
+        let calls = log.snapshot();
+        assert_eq!(calls[1].status, crate::call_log::CallStatus::Refused);
+        assert_eq!(calls[1].usage, CallUsage::default());
+    }
+
+    #[test]
+    fn resending_without_hotwords_logs_both_requests() {
+        let endpoint = canned_server(vec![
+            (400, r#"{"error":{"message":"hotwords"}}"#),
+            (200, r#"{"text":"a"}"#),
+        ]);
+        let request = stepfun::StepFunAsrRequest {
+            endpoint,
+            api_key: "sk-test".into(),
+            model: "stepaudio-2.5-asr".into(),
+            hotwords: vec!["Sayso".into()],
+        };
+        let log = CallLog::default();
+        let samples = vec![0.0; SAMPLE_RATE as usize * 3 / 2];
+        tauri::async_runtime::block_on(stepfun::transcribe(&request, &samples, &log)).unwrap();
+        let calls = log.snapshot();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].status, crate::call_log::CallStatus::Refused);
+        assert_eq!(calls[1].usage.seconds, Some(2));
+        assert!(calls[1].usage.seconds_estimated);
     }
 
     #[test]
