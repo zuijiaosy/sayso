@@ -44,8 +44,30 @@
       "request_failed": "The text model could not be reached.",
       "invalid_output": "The text model returned an unusable reply."
     },
-    "copiedTargetChanged": "You switched windows, so the text was copied to the clipboard",
-    "copiedTerminal": "Multi-line text was copied instead of pasted into the terminal"
+    "copiedTargetChanged": "Focus changed. Text copied to the clipboard.",
+    "copiedTerminal": "Multi-line text was copied instead of pasted into the terminal",
+    "limitReached": "Time limit reached",
+    "asrReason": {
+      "notConfigured": "Set up speech recognition first.",
+      "unauthorized": "Invalid API key or access denied.",
+      "quota": "Rate limit reached or quota exhausted.",
+      "network": "Network error or request timed out.",
+      "other": "Recognition failed. Try again later.",
+      "noSpeech": "No speech detected in the recording.",
+      "recording": "Recording unavailable or history could not be saved.",
+      "cleanup": "Cleanup failed. Existing results were kept.",
+      "noInstruction": "No spoken instruction detected.",
+      "emptySelection": "No text selected.",
+      "selectionLong": "Select up to 8,000 characters.",
+      "selectionUnavailable": "Cannot verify the selection in this app.",
+      "protected": "Selection unavailable in protected fields, terminals or Sayso.",
+      "no_text_model": "Set up a text model to rewrite.",
+      "request_failed": "The text model request failed.",
+      "invalid_output": "The model returned an unusable result."
+    },
+    "rewrite": "Rewrite selection",
+    "rewriting": "Rewriting…",
+    "rewriteFailed": "Cannot rewrite"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} may be blocking 1 shortcut",
@@ -74,7 +96,8 @@
       "usage": "Usage",
       "models": "Models",
       "dictionary": "Dictionary",
-      "settings": "Settings"
+      "settings": "Settings",
+      "personalization": "Personalization"
     },
     "common": {
       "save": "Save",
@@ -131,6 +154,10 @@
       },
       "errors": {
         "set": "Could not set shortcut: {{error}}"
+      },
+      "rewrite": {
+        "title": "Rewrite selection",
+        "description": "Select text and speak an instruction. The text model receives both."
       }
     },
     "history": {
@@ -166,7 +193,10 @@
       "finalText": "Inserted text",
       "duration": "Audio length",
       "time": "Recorded at",
-      "emptyText": "(empty)"
+      "emptyText": "(empty)",
+      "retry": "Transcribe again",
+      "retrying": "Transcribing again…",
+      "translationFailed": "Translation failed. Existing text was kept."
     },
     "usage": {
       "weekChars": "This week",
@@ -247,7 +277,7 @@
         "fetchModels": "Fetch models",
         "testOk": "Text model is working",
         "testFailed": "Text model unavailable: {{error}}",
-        "notConfigured": "No text model is set up: dictation inserts the raw transcript and translation is unavailable.",
+        "notConfigured": "No text model configured. Polish uses local cleanup. Translation and rewrite require a text model.",
         "mode": {
           "title": "Dictation cleanup",
           "off": "Off",
@@ -255,7 +285,9 @@
           "polish": "Polish",
           "offDesc": "Insert the transcript as recognized (dictionary replacements still apply).",
           "fixDesc": "Fix misheard words, sentence breaks and punctuation only.",
-          "polishDesc": "Remove fillers and smooth phrasing without changing the meaning."
+          "polishDesc": "Polish with the text model. If unavailable, use local cleanup.",
+          "local": "Local cleanup",
+          "localDesc": "Remove isolated fillers, repeats and clear self-corrections locally without a text model."
         },
         "prompt": {
           "fixTitle": "Fix-only prompt",
@@ -330,7 +362,11 @@
         "download": "Download update",
         "failed": "Couldn't reach GitHub. Try again later.",
         "openReleases": "Open releases page"
-      }
+      },
+      "recordingLimit": "Recording time limit",
+      "recordingLimitDesc": "Automatically stop and transcribe when the limit is reached.",
+      "minutes": "{{minutes}} minutes",
+      "unlimited": "Unlimited"
     },
     "permissions": {
       "title": "Permissions",
@@ -433,6 +469,50 @@
       "peakWeekdays": "Peak hours: Monday to Friday, {{hours}} (Beijing time)",
       "peakDaily": "Peak hours: every day, {{hours}} (Beijing time)",
       "invalidHours": "Enter valid peak hours, for example 9-12, 14-18"
+    },
+    "rules": {
+      "apps": "App rules",
+      "hint": "Choose an app to customize everyday dictation. Translation and rewrite keep their own instructions.",
+      "name": "Display name",
+      "mode": "Cleanup",
+      "instruction": "Additional instruction",
+      "offHint": "Off and local cleanup do not use a text model. Additional instructions have no effect.",
+      "example": "Use a formal tone",
+      "period": "Remove the final period in short sentences",
+      "periodHint": "Applies to everyday and scene dictation.",
+      "running": "Choose a running app",
+      "browse": "Choose .app…",
+      "edit": "Edit",
+      "error": "Could not load or save the app rule.",
+      "duplicate": "A rule already exists for this app.",
+      "modes": {
+        "off": "Off",
+        "fix": "Fix only",
+        "polish": "Polish",
+        "scene": "Use scene prompt",
+        "global": "Use global setting",
+        "local": "Local cleanup"
+      },
+      "empty": "No app rules yet. Choose an app above to add one."
+    },
+    "phrases": {
+      "title": "Quick phrases",
+      "hint": "Say just the trigger in everyday dictation. Expansions are stored locally in plain text. Never store passwords.",
+      "trigger": "Trigger",
+      "expansion": "Expansion",
+      "limits": "Up to 200 phrases, 80 characters per trigger and 4,000 per expansion.",
+      "add": "Add phrase",
+      "empty": "Add a phrase to insert a frequently used message.",
+      "invalid": "Use a unique trigger with more than punctuation and stay within the length limits.",
+      "error": "Could not save phrases."
+    },
+    "learning": {
+      "title": "Learn from corrections",
+      "description": "For up to 20 seconds after pasting, check only the inserted text for a short correction. Pairs are stored locally. Correct spellings may be sent to your text model as dictionary hints. Turn off to stop learning and applying them.",
+      "words": "Learned words",
+      "clear": "Clear learned words",
+      "remove": "Remove {{word}}",
+      "error": "Could not update learned words."
     }
   }
 }

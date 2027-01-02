@@ -21,33 +21,38 @@ pub enum SessionMode {
     /// Dictation rewritten with the user's own scene prompt (e.g. replies to
     /// customers), on its own shortcut so everyday dictation stays light.
     Scene,
+    Rewrite,
 }
 
 pub const BINDING_DICTATE: &str = "transcribe";
 pub const BINDING_DICTATE_ALT: &str = "transcribe_alt";
 pub const BINDING_TRANSLATE: &str = "translate";
 pub const BINDING_TRANSLATE_ALT: &str = "translate_alt";
+pub const BINDING_REWRITE: &str = "rewrite";
 pub const BINDING_SCENE: &str = "scene";
 /// Upstream id, kept so `--toggle-post-process` / SIGUSR1 keep working.
 pub const BINDING_LEGACY_POST_PROCESS: &str = "transcribe_with_post_process";
 
 /// Every binding that starts a recording session.
 pub fn is_session_binding(id: &str) -> bool {
-    matches!(
-        id,
-        BINDING_DICTATE
-            | BINDING_DICTATE_ALT
-            | BINDING_TRANSLATE
-            | BINDING_TRANSLATE_ALT
-            | BINDING_SCENE
-            | BINDING_LEGACY_POST_PROCESS
-    )
+    (cfg!(target_os = "macos") && id == BINDING_REWRITE)
+        || matches!(
+            id,
+            BINDING_DICTATE
+                | BINDING_DICTATE_ALT
+                | BINDING_TRANSLATE
+                | BINDING_TRANSLATE_ALT
+                | BINDING_SCENE
+                | BINDING_LEGACY_POST_PROCESS
+        )
 }
 
 pub fn mode_for_binding(id: &str) -> SessionMode {
     match id {
         BINDING_TRANSLATE | BINDING_TRANSLATE_ALT => SessionMode::Translate,
         BINDING_SCENE => SessionMode::Scene,
+        #[cfg(target_os = "macos")]
+        BINDING_REWRITE => SessionMode::Rewrite,
         _ => SessionMode::Dictate,
     }
 }
@@ -140,7 +145,7 @@ pub fn custom_scene_prompt(settings: &AppSettings) -> Option<&str> {
 /// The user's override for a dictation mode, if it is set and not blank.
 pub fn custom_dictation_prompt(settings: &AppSettings, mode: DictationPostMode) -> Option<&str> {
     let custom = match mode {
-        DictationPostMode::Off => None,
+        DictationPostMode::Off | DictationPostMode::Local => None,
         DictationPostMode::Fix => settings.dictation_fix_prompt.as_deref(),
         DictationPostMode::Polish => settings.dictation_polish_prompt.as_deref(),
     };
@@ -167,8 +172,17 @@ pub fn build_system_prompt(
     dictionary: &[DictionaryEntry],
     transcript: &str,
 ) -> Option<String> {
+    prompt_with_instruction(kind, dictionary, transcript, None)
+}
+
+pub fn prompt_with_instruction(
+    kind: &PromptKind<'_>,
+    dictionary: &[DictionaryEntry],
+    transcript: &str,
+    instruction: Option<&str>,
+) -> Option<String> {
     let (base, output_rule, is_translate) = match kind {
-        PromptKind::Dictate(DictationPostMode::Off, _) => return None,
+        PromptKind::Dictate(DictationPostMode::Off | DictationPostMode::Local, _) => return None,
         PromptKind::Dictate(DictationPostMode::Fix, custom) => (
             custom.unwrap_or(FIX_PROMPT).to_string(),
             "直接输出修正后的文本，不要任何解释、引号或前后缀。",
@@ -187,6 +201,10 @@ pub fn build_system_prompt(
     };
 
     let mut prompt = base;
+    if let Some(extra) = instruction.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str("\n附加要求：");
+        prompt.push_str(extra);
+    }
     prompt.push('\n');
     prompt.push_str(KEEP_LITERALS);
     prompt.push('\n');
@@ -375,6 +393,10 @@ pub enum OutputRejection {
 /// Strip wrappers models like to add and reject replies that are not a
 /// plausible rewrite of `source`. Only the returned text may be pasted.
 pub fn clean_model_output(raw: &str, source: &str) -> Result<String, OutputRejection> {
+    clean_output(raw, source, false)
+}
+
+pub fn clean_output(raw: &str, source: &str, rewrite: bool) -> Result<String, OutputRejection> {
     let mut s = strip_think_block(raw)
         .replace(['\u{200B}', '\u{200C}', '\u{200D}', '\u{FEFF}'], "")
         .trim()
@@ -431,7 +453,12 @@ pub fn clean_model_output(raw: &str, source: &str) -> Result<String, OutputRejec
         return Err(OutputRejection::Empty);
     }
     let source_len = source.chars().count();
-    if s.chars().count() > source_len * 4 + 200 {
+    let limit = if rewrite {
+        source_len * 8 + 1000
+    } else {
+        source_len * 4 + 200
+    };
+    if s.chars().count() > limit {
         return Err(OutputRejection::TooLong);
     }
     Ok(s)
@@ -469,20 +496,30 @@ pub struct TranslationFailedEvent {
     pub failure: FailedTranslation,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Serialize, Type)]
+pub struct FailedRecognition {
+    pub reason: String,
+    pub entry_id: Option<i64>,
+}
+
+#[derive(Default)]
 struct Inner {
     /// App that was frontmost when recording started.
     target_app: Option<crate::focus_target::FrontApp>,
     mode: SessionMode,
     target_language: String,
     failed: Option<FailedTranslation>,
+    recognition: Option<FailedRecognition>,
+    retrying: bool,
+    pending: Option<crate::rewrite::Pending>,
+    selection: Option<std::sync::Arc<crate::rewrite::Selection>>,
     /// Bumped whenever a failure is shown, so a delayed auto-dismiss only
     /// hides the failure it was scheduled for.
     failure_generation: u64,
 }
 
 /// Process-wide state for the active voice session.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct VoiceSessionState {
     inner: Mutex<Inner>,
 }
@@ -505,9 +542,13 @@ impl VoiceSessionState {
     pub fn begin(&self, mode: SessionMode, target_language: String) -> SessionModeEvent {
         let mut inner = self.lock();
         inner.target_app = None;
+        inner.pending = None;
+        inner.selection = None;
         inner.mode = mode;
         inner.target_language = target_language;
         inner.failed = None;
+        inner.recognition = None;
+        inner.retrying = false;
         SessionModeEvent {
             mode: inner.mode,
             target_language: inner.target_language.clone(),
@@ -548,11 +589,66 @@ impl VoiceSessionState {
         self.lock().target_app.clone()
     }
 
+    pub fn set_pending(&self, pending: crate::rewrite::Pending) {
+        self.lock().pending = Some(pending);
+    }
+    pub fn take_pending(&self) -> Option<crate::rewrite::Pending> {
+        self.lock().pending.take()
+    }
+    pub fn pending_matches(&self, token: &std::sync::Arc<()>) -> bool {
+        self.lock()
+            .pending
+            .as_ref()
+            .is_some_and(|p| std::sync::Arc::ptr_eq(&p.token, token))
+    }
+    pub fn retain_selection(&self, selection: Option<std::sync::Arc<crate::rewrite::Selection>>) {
+        self.lock().selection = selection;
+    }
+    pub fn selection(&self) -> Option<std::sync::Arc<crate::rewrite::Selection>> {
+        self.lock().selection.clone()
+    }
+
     pub fn set_failed(&self, failure: FailedTranslation) -> u64 {
         let mut inner = self.lock();
+        inner.recognition = None;
+        inner.retrying = false;
         inner.failed = Some(failure);
         inner.failure_generation += 1;
         inner.failure_generation
+    }
+
+    pub fn set_recognition_failure(&self, failure: FailedRecognition) -> u64 {
+        let mut inner = self.lock();
+        inner.failed = None;
+        if failure.entry_id.is_none() {
+            inner.selection = None;
+        }
+        inner.recognition = Some(failure);
+        inner.retrying = false;
+        inner.failure_generation += 1;
+        inner.failure_generation
+    }
+
+    pub fn recognition_failure(&self) -> Option<FailedRecognition> {
+        self.lock().recognition.clone()
+    }
+
+    /// Claim the recording once and invalidate the card's auto-dismiss timer.
+    /// The generation stays active through focus lookup and paste.
+    pub fn start_retry(&self) -> Option<(i64, u64)> {
+        let mut inner = self.lock();
+        let id = inner.recognition.as_ref()?.entry_id?;
+        if inner.retrying {
+            return None;
+        }
+        inner.retrying = true;
+        inner.failure_generation += 1;
+        Some((id, inner.failure_generation))
+    }
+
+    pub fn retry_active(&self, generation: u64) -> bool {
+        let inner = self.lock();
+        inner.retrying && inner.failure_generation == generation
     }
 
     pub fn failed(&self) -> Option<FailedTranslation> {
@@ -562,7 +658,7 @@ impl VoiceSessionState {
     /// Clear the failure; with `generation`, only if it is still the same one.
     pub fn clear_failed(&self, generation: Option<u64>) -> bool {
         let mut inner = self.lock();
-        if inner.failed.is_none() {
+        if inner.failed.is_none() && inner.recognition.is_none() {
             return false;
         }
         if let Some(g) = generation {
@@ -571,6 +667,9 @@ impl VoiceSessionState {
             }
         }
         inner.failed = None;
+        inner.recognition = None;
+        inner.retrying = false;
+        inner.selection = None;
         true
     }
 }
@@ -806,5 +905,60 @@ mod tests {
         );
         assert!(st.clear_failed(Some(g2)));
         assert!(st.failed().is_none());
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    #[test]
+    fn rewrite_context_lives_only_through_the_current_retry() {
+        let state = VoiceSessionState::default();
+        let failure = FailedRecognition {
+            reason: "request_failed".into(),
+            entry_id: Some(1),
+        };
+        for new_session in [false, true] {
+            state.begin(SessionMode::Rewrite, "en".into());
+            let selected =
+                std::sync::Arc::new(crate::rewrite::Selection::new("source".into(), None).unwrap());
+            let weak = std::sync::Arc::downgrade(&selected);
+            state.retain_selection(Some(selected));
+            let initial = state.set_recognition_failure(failure.clone());
+            state.start_retry().unwrap();
+            assert!(!state.clear_failed(Some(initial)));
+            assert!(weak.upgrade().is_some());
+            if new_session {
+                state.begin(SessionMode::Dictate, "en".into());
+            } else {
+                state.clear_failed(None);
+            }
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn retry_is_exclusive_and_invalidated_by_dismissal_or_new_session() {
+        let state = VoiceSessionState::default();
+        let mut failure = FailedRecognition {
+            reason: "network".into(),
+            entry_id: None,
+        };
+        state.set_recognition_failure(failure.clone());
+        assert!(state.start_retry().is_none());
+        failure.entry_id = Some(42);
+        let first = state.set_recognition_failure(failure.clone());
+        let (id, generation) = state.start_retry().unwrap();
+        assert_eq!(id, 42);
+        assert!(state.start_retry().is_none());
+        assert!(!state.clear_failed(Some(first)));
+        assert!(state.retry_active(generation));
+        state.clear_failed(None);
+        assert!(!state.retry_active(generation));
+        state.set_recognition_failure(failure);
+        let (_, next) = state.start_retry().unwrap();
+        state.begin(SessionMode::Dictate, "en".into());
+        assert!(!state.retry_active(next));
+        assert!(!state.clear_failed(Some(next)));
     }
 }

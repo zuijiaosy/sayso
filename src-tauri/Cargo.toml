@@ -200,3 +200,8 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "unwind"
+
+# AppKit requires the process main thread, which libtest reserves for its runner.
+[[test]]
+name = "private_pasteboard"
+harness = false

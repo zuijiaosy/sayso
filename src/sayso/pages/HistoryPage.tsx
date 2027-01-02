@@ -8,7 +8,14 @@ import React, {
 import { useTranslation } from "react-i18next";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { toast } from "sonner";
-import { Copy, Info, Search, Trash2 } from "lucide-react";
+import {
+  Copy,
+  Info,
+  Search,
+  Trash2,
+  RotateCcw,
+  LoaderCircle,
+} from "lucide-react";
 import {
   commands,
   events,
@@ -131,6 +138,30 @@ const EntryRow: React.FC<{ entry: HistoryEntry; showMode: boolean }> = ({
     [i18n.language],
   );
   const text = finalText(entry);
+  const [retrying, setRetrying] = useState(false);
+  const retryLabel = t(
+    retrying ? "sayso.history.retrying" : "sayso.history.retry",
+  );
+  const retry = async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      const result = await commands.retryHistoryEntryTranscription(entry.id);
+      if (result.status === "error") {
+        toast.error(
+          result.error === "translation"
+            ? t("sayso.history.translationFailed")
+            : t(`overlay.asrReason.${result.error}`, {
+                defaultValue: t("overlay.asrReason.other"),
+              }),
+        );
+      }
+    } catch {
+      toast.error(t("overlay.asrReason.other"));
+    } finally {
+      setRetrying(false);
+    }
+  };
   const [detailsOpen, setDetailsOpen] = useState(false);
 
   return (
@@ -152,8 +183,27 @@ const EntryRow: React.FC<{ entry: HistoryEntry; showMode: boolean }> = ({
         )}
       </div>
       <div className="relative shrink-0">
-        <EntryCost cost={entry.cost} />
-        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+        {!retrying && <EntryCost cost={entry.cost} />}
+        <div
+          className={`flex items-center gap-0.5 group-hover:opacity-100 focus-within:opacity-100 transition-opacity ${retrying ? "" : "opacity-0"}`}
+        >
+          {entry.file_name && !entry.is_rewrite && (
+            <Button
+              variant="ghost"
+              size="sm"
+              title={retryLabel}
+              aria-label={retryLabel}
+              aria-busy={retrying}
+              disabled={retrying}
+              onClick={retry}
+            >
+              {retrying ? (
+                <LoaderCircle size={14} className="animate-spin" />
+              ) : (
+                <RotateCcw size={14} />
+              )}
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="sm"

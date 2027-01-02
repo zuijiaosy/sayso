@@ -42,13 +42,35 @@ static RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
 /// start the next session (overwriting the target app) before it gets there.
 pub(crate) struct PasteOwner {
     session: u64,
+    pub(crate) selection: Option<Arc<crate::rewrite::Selection>>,
+    #[cfg(target_os = "macos")]
+    probe: Option<crate::learning::Probe>,
+    pub(crate) retry_generation: Option<u64>,
     target: Option<crate::focus_target::FrontApp>,
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn session_current(session: u64) -> bool {
+    RECORDING_SESSION.load(Ordering::SeqCst) == session
+}
+
 impl PasteOwner {
+    pub(crate) fn prepare_learning(&mut self, app: &AppHandle, eligible: bool) {
+        #[cfg(target_os = "macos")]
+        if eligible {
+            self.probe = crate::learning::Probe::prepare(app, self.session, self.target.as_ref());
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app, eligible);
+    }
+
     pub(crate) fn capture(app: &AppHandle) -> Self {
         Self {
             session: RECORDING_SESSION.load(Ordering::SeqCst),
+            retry_generation: None,
+            #[cfg(target_os = "macos")]
+            probe: None,
+            selection: None,
             target: app.state::<VoiceSessionState>().target_app(),
         }
     }
@@ -117,7 +139,10 @@ pub(crate) fn is_blank_transcription(transcription: &str) -> bool {
     !transcription.chars().any(char::is_alphanumeric)
 }
 
-async fn complete_unless_cancelled<F, C>(operation: F, is_cancelled: C) -> Option<F::Output>
+pub(crate) async fn complete_unless_cancelled<F, C>(
+    operation: F,
+    is_cancelled: C,
+) -> Option<F::Output>
 where
     F: Future,
     C: Fn() -> bool,
@@ -163,9 +188,13 @@ impl TextModelError {
 }
 
 /// Time budget for one text-model call, scaled with transcript length.
-fn text_model_timeout(text: &str) -> Duration {
+fn text_model_timeout(text: &str, rewrite: bool) -> Duration {
     let chars = text.chars().count() as u64;
-    Duration::from_secs((15 + chars / 100).min(45))
+    if rewrite {
+        Duration::from_secs((45 + chars / 80).min(120))
+    } else {
+        Duration::from_secs((15 + chars / 100).min(45))
+    }
 }
 
 /// Cleaned text-model output plus which provider/model produced it.
@@ -184,7 +213,7 @@ pub(crate) async fn run_text_model(
     user_text: &str,
     log: &CallLog,
 ) -> Result<TextModelOutput, TextModelError> {
-    let result = request_text_model(settings, system_prompt, user_text, log).await;
+    let result = request_text_model(settings, system_prompt, user_text, log, None).await;
     if matches!(result, Err(TextModelError::InvalidOutput(_))) {
         log.reject_last_reply();
     }
@@ -196,7 +225,12 @@ async fn request_text_model(
     system_prompt: &str,
     user_text: &str,
     log: &CallLog,
+    selection: Option<&str>,
 ) -> Result<TextModelOutput, TextModelError> {
+    let clean = |raw: &str| match selection {
+        Some(source) => crate::voice::clean_output(raw, source, true),
+        None => crate::voice::clean_model_output(raw, user_text),
+    };
     let started = Instant::now();
     let provider = settings
         .active_post_process_provider()
@@ -231,7 +265,7 @@ async fn request_text_model(
             ) {
                 Ok(result) => {
                     log.local(CallKind::Llm, &provider.id, None, Some(elapsed_ms(started)));
-                    crate::voice::clean_model_output(&result, user_text)
+                    clean(&result)
                         .map(|text| TextModelOutput {
                             text,
                             // The "model" setting here is a token limit, not a name,
@@ -310,13 +344,17 @@ async fn request_text_model(
         Some(system_prompt.to_string()),
         schema,
         disable_reasoning,
+        selection.is_some(),
         log,
     );
-    let completion = match tokio::time::timeout(text_model_timeout(user_text), request).await {
-        Err(_) => return Err(TextModelError::Request("timed out".into())),
-        Ok(Err(e)) => return Err(TextModelError::Request(e)),
-        Ok(Ok(completion)) => completion,
-    };
+    let completion =
+        match tokio::time::timeout(text_model_timeout(user_text, selection.is_some()), request)
+            .await
+        {
+            Err(_) => return Err(TextModelError::Request("timed out".into())),
+            Ok(Err(e)) => return Err(TextModelError::Request(e)),
+            Ok(Ok(completion)) => completion,
+        };
     let trace = LlmTrace {
         provider: provider.id.clone(),
         model: Some(model.clone()),
@@ -341,7 +379,7 @@ async fn request_text_model(
         content
     };
 
-    crate::voice::clean_model_output(&text, user_text)
+    clean(&text)
         .map(|text| TextModelOutput { text, trace })
         .map_err(|r| TextModelError::InvalidOutput(format!("{r:?}")))
 }
@@ -394,7 +432,14 @@ async fn maybe_convert_chinese_variant(
     }
 }
 
+pub(crate) enum OutputFailure {
+    Translation(FailedTranslation),
+    Rewrite(&'static str),
+}
+
 pub(crate) struct ProcessedTranscription {
+    pub cleanup_failed: bool,
+    pub phrase: bool,
     pub final_text: String,
     pub post_processed_text: Option<String>,
     pub post_process_prompt: Option<String>,
@@ -435,9 +480,11 @@ pub(crate) async fn process_transcription_output(
     transcription: &str,
     mode: SessionMode,
     target_language: &str,
+    rule: Option<&crate::personalization::AppRule>,
+    selection: Option<&crate::rewrite::Selection>,
     log: &CallLog,
-) -> Result<ProcessedTranscription, FailedTranslation> {
-    let settings = get_settings(app);
+) -> Result<ProcessedTranscription, OutputFailure> {
+    let mut settings = get_settings(app);
     let mut text = transcription.to_string();
 
     // Resolve the language the transcription actually ran in (the persisted
@@ -449,70 +496,111 @@ pub(crate) async fn process_transcription_output(
     }
 
     let replaced = crate::voice::apply_dictionary_replacements(&text, &settings.dictionary);
-    let dictionary_changed = replaced != transcription;
-    text = replaced;
+    if mode == SessionMode::Dictate {
+        if let Some(expansion) =
+            crate::personalization::expand(&settings.phrases, transcription, &replaced)
+        {
+            return Ok(ProcessedTranscription {
+                cleanup_failed: false,
+                phrase: true,
+                final_text: expansion.to_owned(),
+                post_processed_text: Some(expansion.to_owned()),
+                post_process_prompt: None,
+                llm: None,
+            });
+        }
+    }
+    let learned = crate::learning::active_hints(app, &settings.dictionary);
+    text = crate::voice::apply_dictionary_replacements(&replaced, &learned);
+    settings.dictionary.extend(learned);
+    let dictionary_changed = text != transcription;
 
-    let unchanged = |text: String| ProcessedTranscription {
-        post_processed_text: dictionary_changed.then(|| text.clone()),
-        final_text: text,
-        post_process_prompt: None,
-        llm: None,
+    let finish = |mut value: String,
+                  prompt: Option<String>,
+                  llm: Option<LlmTrace>,
+                  cleanup_failed: bool| {
+        if matches!(mode, SessionMode::Dictate | SessionMode::Scene)
+            && rule.is_some_and(|r| r.strip_period)
+        {
+            value.truncate(crate::personalization::strip_short_period(&value).len());
+        }
+        ProcessedTranscription {
+            post_processed_text: (dictionary_changed || llm.is_some() || value != transcription)
+                .then(|| value.clone()),
+            final_text: value,
+            post_process_prompt: prompt,
+            llm,
+            cleanup_failed,
+            phrase: false,
+        }
     };
-
-    if is_blank_transcription(&text) {
-        return Ok(unchanged(String::new()));
+    if mode != SessionMode::Rewrite && is_blank_transcription(&text) {
+        return Ok(finish(String::new(), None, None, false));
     }
 
     match mode {
-        SessionMode::Dictate => {
-            let post_mode = settings.dictation_post_mode;
-            let kind = PromptKind::Dictate(
-                post_mode,
-                crate::voice::custom_dictation_prompt(&settings, post_mode),
-            );
-            let Some(system_prompt) =
-                crate::voice::build_system_prompt(&kind, &settings.dictionary, &text)
-            else {
-                return Ok(unchanged(text));
-            };
-            match run_text_model(&settings, &system_prompt, &text, log).await {
-                Ok(processed) => Ok(ProcessedTranscription {
-                    post_processed_text: Some(processed.text.clone()),
-                    final_text: processed.text,
-                    post_process_prompt: Some(system_prompt),
-                    llm: Some(processed.trace),
-                }),
-                Err(TextModelError::NotConfigured(why)) => {
-                    debug!("Dictation post-processing skipped: {why}");
-                    Ok(unchanged(text))
-                }
+        SessionMode::Rewrite => {
+            if is_blank_transcription(&text) {
+                return Err(OutputFailure::Rewrite("noInstruction"));
+            }
+            let selected = selection.ok_or(OutputFailure::Rewrite("selectionUnavailable"))?;
+            let (system, user) = crate::rewrite::prompt(&settings.dictionary, &text, selected);
+            match request_text_model(&settings, &system, &user, log, Some(&selected.text)).await {
+                Ok(output) => Ok(finish(output.text, None, Some(output.trace), false)),
                 Err(err) => {
-                    warn!("Dictation post-processing failed ({err:?}); inserting the transcript");
-                    Ok(unchanged(text))
+                    if matches!(err, TextModelError::InvalidOutput(_)) {
+                        log.reject_last_reply();
+                    }
+                    Err(OutputFailure::Rewrite(err.reason_code()))
                 }
             }
         }
-        SessionMode::Scene => {
-            // Always uses the text model, whatever the everyday dictation
-            // mode is; without one it falls back to the transcript.
-            let kind = PromptKind::Scene(crate::voice::custom_scene_prompt(&settings));
-            let system_prompt =
-                crate::voice::build_system_prompt(&kind, &settings.dictionary, &text)
-                    .expect("scene dictation always has a prompt");
+
+        SessionMode::Dictate | SessionMode::Scene => {
+            let (kind, instruction) = if mode == SessionMode::Dictate {
+                (
+                    crate::personalization::dictation_prompt(&settings, rule),
+                    rule.map(|r| r.instruction.as_str()),
+                )
+            } else {
+                (
+                    PromptKind::Scene(crate::voice::custom_scene_prompt(&settings)),
+                    None,
+                )
+            };
+            use crate::settings::DictationPostMode;
+            let fallback = || {
+                if matches!(
+                    kind,
+                    PromptKind::Dictate(DictationPostMode::Local | DictationPostMode::Polish, _)
+                ) {
+                    crate::local_cleanup::clean(&text)
+                } else {
+                    text.clone()
+                }
+            };
+            let Some(system_prompt) = crate::voice::prompt_with_instruction(
+                &kind,
+                &settings.dictionary,
+                &text,
+                instruction,
+            ) else {
+                return Ok(finish(fallback(), None, None, false));
+            };
             match run_text_model(&settings, &system_prompt, &text, log).await {
-                Ok(processed) => Ok(ProcessedTranscription {
-                    post_processed_text: Some(processed.text.clone()),
-                    final_text: processed.text,
-                    post_process_prompt: Some(system_prompt),
-                    llm: Some(processed.trace),
-                }),
-                Err(TextModelError::NotConfigured(why)) => {
-                    debug!("Scene post-processing skipped: {why}");
-                    Ok(unchanged(text))
+                Ok(processed) => Ok(finish(
+                    processed.text,
+                    Some(system_prompt),
+                    Some(processed.trace),
+                    false,
+                )),
+                Err(TextModelError::NotConfigured(reason)) => {
+                    debug!("Dictation post-processing skipped: {reason}");
+                    Ok(finish(fallback(), None, None, false))
                 }
                 Err(err) => {
-                    warn!("Scene post-processing failed ({err:?}); inserting the transcript");
-                    Ok(unchanged(text))
+                    warn!("Dictation post-processing failed: {err:?}");
+                    Ok(finish(fallback(), None, None, true))
                 }
             }
         }
@@ -528,6 +616,8 @@ pub(crate) async fn process_transcription_output(
                     .expect("translation always has a prompt");
             match run_text_model(&settings, &system_prompt, &text, log).await {
                 Ok(translated) => Ok(ProcessedTranscription {
+                    cleanup_failed: false,
+                    phrase: false,
                     post_processed_text: Some(translated.text.clone()),
                     final_text: translated.text,
                     post_process_prompt: Some(system_prompt),
@@ -535,11 +625,11 @@ pub(crate) async fn process_transcription_output(
                 }),
                 Err(err) => {
                     warn!("Translation failed: {err:?}");
-                    Err(FailedTranslation {
+                    Err(OutputFailure::Translation(FailedTranslation {
                         source_text: text,
                         target_language: target.code,
                         reason: err.reason_code().to_string(),
-                    })
+                    }))
                 }
             }
         }
@@ -559,62 +649,111 @@ pub(crate) fn paste_and_finish(
     let ah = app.clone();
     let paste_time = Instant::now();
     let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
-    let PasteOwner { session, target } = owner;
-    let is_current = move || RECORDING_SESSION.load(Ordering::SeqCst) == session;
-    // A new session may have started while this paste ran; the overlay and
-    // tray are then its, not ours to reset.
-    let finish = move |ah: &AppHandle| {
-        if RECORDING_SESSION.load(Ordering::SeqCst) == session {
-            utils::hide_recording_overlay(ah);
-            set_tray_state(ah, TrayIconState::Idle);
-        }
+    let PasteOwner {
+        session,
+        target,
+        retry_generation,
+        selection,
+        #[cfg(target_os = "macos")]
+        probe,
+    } = owner;
+    // Serialize the ownership check and UI update with the next recording start.
+    let finish = move |ah: &AppHandle, copied| {
+        ah.state::<TranscriptionCoordinator>()
+            .session_action(move |app| {
+                if RECORDING_SESSION.load(Ordering::SeqCst) != session {
+                    return;
+                }
+                if let Some(generation) = retry_generation {
+                    if !app
+                        .state::<VoiceSessionState>()
+                        .clear_failed(Some(generation))
+                    {
+                        return;
+                    }
+                }
+                if let Some(reason) = copied {
+                    utils::show_copied_notice(app, reason);
+                } else {
+                    utils::hide_recording_overlay(app);
+                }
+                set_tray_state(app, TrayIconState::Idle);
+            });
     };
     std::thread::Builder::new()
         .name("paste".into())
         .spawn(move || {
-            if let Some(generation) = cancel_generation {
-                if rm.was_cancelled_since(generation) {
-                    debug!("Transcription operation cancelled before paste");
-                    finish(&ah);
-                    return;
-                }
+            let cancelled = || {
+                (selection.is_some() && RECORDING_SESSION.load(Ordering::SeqCst) != session)
+                    || cancel_generation.is_some_and(|g| rm.was_cancelled_since(g))
+                    || retry_generation
+                        .is_some_and(|g| !ah.state::<VoiceSessionState>().retry_active(g))
+            };
+            if cancelled() {
+                return;
             }
             let current = crate::focus_target::frontmost_app();
-            match crate::focus_target::decide_insert(target.as_ref(), current.as_ref(), &text) {
+            let changed = if let Some(selected) = selection.as_ref() {
+                Some(!crate::rewrite::unchanged(
+                    &ah,
+                    target.as_ref(),
+                    selected,
+                    cancelled,
+                ))
+            } else {
+                crate::focus_target::focus_changed(target.as_ref(), current.as_ref())
+            };
+            let current = crate::focus_target::frontmost_app();
+            if cancelled() {
+                return;
+            }
+            match crate::focus_target::decide_insert(
+                target.as_ref(),
+                current.as_ref(),
+                changed,
+                &text,
+            ) {
                 crate::focus_target::InsertDecision::CopyOnly(reason) => {
-                    use tauri_plugin_clipboard_manager::ClipboardExt;
                     debug!("Not pasting ({reason:?}); leaving the text on the clipboard");
-                    if let Err(e) = ah.clipboard().write_text(text) {
+                    if let Err(e) = utils::copy_result(&ah, &text) {
                         error!("Failed to copy text to clipboard: {}", e);
                         let _ = ah.emit("paste-error", ());
-                        finish(&ah);
-                    } else if is_current() {
-                        utils::show_copied_notice(&ah, reason);
-                        set_tray_state(&ah, TrayIconState::Idle);
+                        finish(&ah, None);
+                    } else {
+                        finish(&ah, Some(reason));
                     }
                     return;
                 }
                 crate::focus_target::InsertDecision::Paste => {}
             }
-            match utils::paste(text, ah.clone()) {
-                Ok(()) => debug!("Text pasted successfully in {:?}", paste_time.elapsed()),
+            #[cfg(target_os = "macos")]
+            let started = Instant::now();
+            match utils::paste(text, ah.clone(), cancelled, selection.is_some()) {
+                Ok(inserted) => {
+                    #[cfg(target_os = "macos")]
+                    if let (Some(probe), Some(inserted)) = (probe, inserted) {
+                        probe.confirm(started, inserted);
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = inserted;
+                    debug!("Text pasted successfully in {:?}", paste_time.elapsed());
+                }
                 Err(e) => {
                     error!("Failed to paste transcription: {}", e);
                     let _ = ah.emit("paste-error", ());
                 }
             }
-            finish(&ah);
+            finish(&ah, None);
         })
         .map(|_| ())
         .unwrap_or_else(|e| {
             error!("Failed to start the paste thread: {:?}", e);
-            utils::hide_recording_overlay(app);
-            set_tray_state(app, TrayIconState::Idle);
+            finish(app, None);
         });
 }
 
-/// How long a translation failure stays on screen if the user ignores it.
-const TRANSLATION_FAILURE_DISMISS: Duration = Duration::from_secs(15);
+/// How long a failure stays on screen if the user ignores it.
+const FAILURE_DISMISS: Duration = Duration::from_secs(15);
 
 /// Keep the overlay up with the failure so the user can retry or copy the
 /// source text. Nothing is pasted.
@@ -625,21 +764,44 @@ pub(crate) fn show_translation_failure(app: &AppHandle, failure: FailedTranslati
     utils::show_translation_failed_overlay(app);
     set_tray_state(app, TrayIconState::Idle);
 
+    dismiss_later(app, generation);
+}
+
+pub(crate) fn show_recognition_failure(app: &AppHandle, reason: &str, entry_id: Option<i64>) {
+    let generation =
+        app.state::<VoiceSessionState>()
+            .set_recognition_failure(crate::voice::FailedRecognition {
+                reason: reason.into(),
+                entry_id,
+            });
+    utils::set_overlay_picker_open(app, false);
+    utils::show_overlay_state(app, "asr_failed");
+    set_tray_state(app, TrayIconState::Idle);
+    dismiss_later(app, generation);
+}
+
+fn dismiss_later(app: &AppHandle, generation: u64) {
     let ah = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(TRANSLATION_FAILURE_DISMISS);
-        if ah
-            .state::<VoiceSessionState>()
-            .clear_failed(Some(generation))
-        {
-            utils::hide_recording_overlay(&ah);
-        }
+        std::thread::sleep(FAILURE_DISMISS);
+        ah.state::<TranscriptionCoordinator>()
+            .session_action(move |ah| {
+                if ah
+                    .state::<VoiceSessionState>()
+                    .clear_failed(Some(generation))
+                {
+                    utils::hide_recording_overlay(ah);
+                }
+            });
     });
 }
 
 /// Called by the coordinator when Left Shift joins a held Fn.
 pub(crate) fn switch_session_mode(app: &AppHandle, mode: SessionMode) {
     let event = app.state::<VoiceSessionState>().set_mode(mode);
+    if mode == SessionMode::Rewrite {
+        crate::rewrite::begin(app);
+    }
     utils::set_overlay_session_mode(app, event.mode);
     let _ = event.emit(app);
 }
@@ -693,9 +855,12 @@ impl ShortcutAction for TranscribeAction {
                 settings.translate_target_language.clone(),
             );
             utils::set_overlay_session_mode(app, event.mode);
-            let _ = event.emit(app);
+            let _ = event.clone().emit(app);
             app.state::<VoiceSessionState>()
-                .set_target_app(crate::focus_target::frontmost_app());
+                .set_target_app(crate::focus_target::capture_target());
+            if event.mode == SessionMode::Rewrite {
+                crate::rewrite::begin(app);
+            }
         }
 
         RECORDING_SESSION.fetch_add(1, Ordering::SeqCst);
@@ -816,6 +981,7 @@ impl ShortcutAction for TranscribeAction {
         } else {
             // Starting failed (for example due to blocked microphone permissions).
             // Revert UI state so we don't stay stuck in the recording overlay.
+            app.state::<VoiceSessionState>().take_pending();
             tm.cancel_stream();
             utils::hide_recording_overlay(app);
             set_tray_state(app, TrayIconState::Idle);
@@ -843,7 +1009,7 @@ impl ShortcutAction for TranscribeAction {
         );
     }
 
-    fn stop(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
+    fn stop(&self, app: &AppHandle, binding_id: &str, shortcut_str: &str) {
         // Prevent a slow microphone from emitting a ready event or start chime
         // after the user has already requested stop.
         app.state::<Arc<AudioRecordingManager>>()
@@ -869,7 +1035,10 @@ impl ShortcutAction for TranscribeAction {
         // Capture this before finalizing the stream so every later working state
         // targets the same overlay that was shown for this transcription.
         let use_streaming_overlay = should_use_streaming_overlay(style, tm.is_streaming());
-        if use_streaming_overlay {
+        let reached_limit = shortcut_str == "recording-limit";
+        if reached_limit {
+            utils::show_overlay_state(app, "limit_reached");
+        } else if use_streaming_overlay {
             tm.emit_stream_working(StreamWorkKind::Transcribing);
         } else {
             show_transcribing_overlay(app);
@@ -885,11 +1054,21 @@ impl ShortcutAction for TranscribeAction {
                                                  // Mode and target language are frozen here: changes made while the
                                                  // text is processed apply to the next session.
         let (session_mode, target_language) = app.state::<VoiceSessionState>().snapshot();
-        let dictation_post_mode = get_settings(app).dictation_post_mode;
-        let uses_text_model = matches!(session_mode, SessionMode::Translate | SessionMode::Scene)
-            || dictation_post_mode != crate::settings::DictationPostMode::Off;
         let cancel_generation = rm.cancel_generation();
-        let owner = PasteOwner::capture(app);
+        let mut owner = PasteOwner::capture(app);
+        let bundle_id = owner.target.as_ref().and_then(|a| a.bundle_id.clone());
+        let settings = get_settings(app);
+        let rule = crate::personalization::matched(&settings, bundle_id.as_deref());
+        let uses_text_model = session_mode != SessionMode::Dictate
+            || !matches!(
+                crate::personalization::dictation_prompt(&settings, rule.as_ref()),
+                PromptKind::Dictate(
+                    crate::settings::DictationPostMode::Off
+                        | crate::settings::DictationPostMode::Local,
+                    _
+                )
+            );
+        let pending = app.state::<VoiceSessionState>().take_pending();
 
         tauri::async_runtime::spawn(async move {
             let _guard = FinishGuard(ah.clone(), Arc::clone(&tm));
@@ -916,6 +1095,31 @@ impl ShortcutAction for TranscribeAction {
                     return;
                 }
 
+                if session_mode == SessionMode::Rewrite {
+                    match crate::rewrite::resolve(
+                        pending,
+                        &ah,
+                        owner.target.clone(),
+                        cancel_generation,
+                    )
+                    .await
+                    {
+                        _ if rm.was_cancelled_since(cancel_generation) => {
+                            tm.cancel_stream();
+                            return;
+                        }
+                        Ok(selection) if !samples.is_empty() => owner.selection = Some(selection),
+                        result => {
+                            tm.cancel_stream();
+                            show_recognition_failure(
+                                &ah,
+                                result.err().unwrap_or("noInstruction"),
+                                None,
+                            );
+                            return;
+                        }
+                    }
+                }
                 if samples.is_empty() {
                     debug!("Recording produced no audio samples; skipping persistence");
                     // Tear down any streaming worker so its channel doesn't leak
@@ -930,7 +1134,7 @@ impl ShortcutAction for TranscribeAction {
                     // the sample count is the session's spoken length.
                     let audio_ms = (sample_count as i64) * 1000
                         / crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE as i64;
-                    let file_name = format!("sayso-{}.wav", chrono::Utc::now().timestamp());
+                    let file_name = format!("sayso-{}.wav", chrono::Utc::now().timestamp_millis());
                     let wav_path = hm.recordings_dir().join(&file_name);
                     let wav_path_for_verify = wav_path.clone();
                     let samples_for_wav = samples.clone();
@@ -980,7 +1184,7 @@ impl ShortcutAction for TranscribeAction {
                                 asr_trace.usage = cloud.usage;
                                 Ok(cloud.text)
                             }
-                            Some(Err(e)) => Err(anyhow::anyhow!(e.to_string())),
+                            Some(Err(e)) => Err(anyhow::Error::new(e)),
                         }
                     } else {
                         match tm.finalize_stream() {
@@ -991,7 +1195,14 @@ impl ShortcutAction for TranscribeAction {
                             // surfaced instead — the worker may still hold the engine,
                             // so a batch fallback would contend with it.
                             Ok(Some(text)) if !text.trim().is_empty() => Ok(text),
-                            Ok(_) => tm.transcribe(samples),
+                            Ok(_) => {
+                                let manager = tm.clone();
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    manager.transcribe(samples)
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(anyhow::anyhow!(e)))
+                            }
                             Err(err) => Err(err),
                         }
                     };
@@ -1053,7 +1264,7 @@ impl ShortcutAction for TranscribeAction {
                                 utils::redact_text(&transcription)
                             );
 
-                            if uses_text_model && !transcription.is_empty() {
+                            if !reached_limit && uses_text_model && !transcription.is_empty() {
                                 if use_streaming_overlay {
                                     tm.emit_stream_working(StreamWorkKind::Polishing);
                                 } else {
@@ -1066,6 +1277,8 @@ impl ShortcutAction for TranscribeAction {
                                     &transcription,
                                     session_mode,
                                     &target_language,
+                                    rule.as_ref(),
+                                    owner.selection.as_deref(),
                                     calls.log(),
                                 ),
                                 || rm.was_cancelled_since(cancel_generation),
@@ -1088,41 +1301,67 @@ impl ShortcutAction for TranscribeAction {
                             let processed = match processed {
                                 Ok(processed) => processed,
                                 Err(failure) => {
-                                    if wav_saved {
-                                        if let Err(err) = hm.save_entry(
+                                    let entry_id = if wav_saved {
+                                        match hm.save_entry(
                                             NewHistoryEntry {
                                                 file_name,
+                                                phrase: false,
                                                 transcription_text: transcription,
                                                 post_process_requested: true,
                                                 post_processed_text: None,
                                                 post_process_prompt: None,
                                                 mode: session_mode,
+                                                bundle_id: bundle_id.clone(),
+                                                target_language: target_language.clone(),
                                                 audio_ms,
                                                 asr: Some(asr_trace),
                                                 llm: None,
                                             },
                                             calls.log(),
                                         ) {
-                                            error!("Failed to save history entry: {}", err);
+                                            Ok(entry) => Some(entry.id),
+                                            Err(err) => {
+                                                error!("Failed to save history entry: {err}");
+                                                None
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    match failure {
+                                        OutputFailure::Rewrite(reason) => {
+                                            ah.state::<VoiceSessionState>()
+                                                .retain_selection(owner.selection);
+                                            show_recognition_failure(&ah, reason, entry_id);
+                                        }
+                                        OutputFailure::Translation(failure) => {
+                                            show_translation_failure(&ah, failure)
                                         }
                                     }
-                                    show_translation_failure(&ah, failure);
                                     return;
                                 }
                             };
 
+                            owner.prepare_learning(
+                                &ah,
+                                matches!(session_mode, SessionMode::Dictate | SessionMode::Scene)
+                                    && !processed.phrase,
+                            );
                             // Save to history if WAV was saved
                             if wav_saved {
                                 if let Err(err) = hm.save_entry(
                                     NewHistoryEntry {
                                         file_name,
+                                        phrase: processed.phrase,
                                         transcription_text: transcription,
-                                        post_process_requested: processed
-                                            .post_process_prompt
-                                            .is_some(),
+                                        post_process_requested: session_mode
+                                            == SessionMode::Rewrite
+                                            || processed.post_process_prompt.is_some(),
                                         post_processed_text: processed.post_processed_text.clone(),
                                         post_process_prompt: processed.post_process_prompt.clone(),
                                         mode: session_mode,
+                                        bundle_id: bundle_id.clone(),
+                                        target_language: target_language.clone(),
                                         audio_ms,
                                         asr: Some(asr_trace),
                                         llm: processed.llm.clone(),
@@ -1155,31 +1394,41 @@ impl ShortcutAction for TranscribeAction {
                                 return;
                             }
 
-                            error!("Transcription failed: {}", err);
-                            // Surface the failure to the UI (toast). The full
-                            // message is also in sayso.log via the line above.
-                            let _ = ah.emit("transcription-error", err.to_string());
-                            // Save entry with empty text so user can retry
-                            if wav_saved {
-                                if let Err(save_err) = hm.save_entry(
+                            let reason = err
+                                .downcast_ref::<crate::asr::AsrError>()
+                                .map_or("other", crate::asr::AsrError::reason_code);
+                            error!("Transcription failed ({reason}): {err}");
+                            let _ = ah.emit("transcription-error", reason);
+                            let entry_id = if wav_saved {
+                                match hm.save_entry(
                                     NewHistoryEntry {
                                         file_name,
+                                        phrase: false,
                                         transcription_text: String::new(),
                                         post_process_requested: uses_text_model,
                                         post_processed_text: None,
                                         post_process_prompt: None,
                                         mode: session_mode,
+                                        bundle_id: bundle_id.clone(),
+                                        target_language: target_language.clone(),
                                         audio_ms,
                                         asr: Some(asr_trace),
                                         llm: None,
                                     },
                                     calls.log(),
                                 ) {
-                                    error!("Failed to save failed history entry: {}", save_err);
+                                    Ok(entry) => Some(entry.id),
+                                    Err(save_err) => {
+                                        error!("Failed to save failed history entry: {save_err}");
+                                        None
+                                    }
                                 }
-                            }
-                            utils::hide_recording_overlay(&ah);
-                            set_tray_state(&ah, TrayIconState::Idle);
+                            } else {
+                                None
+                            };
+                            ah.state::<VoiceSessionState>()
+                                .retain_selection(owner.selection);
+                            show_recognition_failure(&ah, reason, entry_id);
                         }
                     }
                 }
@@ -1244,6 +1493,8 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
         crate::voice::BINDING_TRANSLATE,
         crate::voice::BINDING_TRANSLATE_ALT,
         crate::voice::BINDING_SCENE,
+        #[cfg(target_os = "macos")]
+        crate::voice::BINDING_REWRITE,
         crate::voice::BINDING_LEGACY_POST_PROCESS,
     ] {
         map.insert(
@@ -1274,6 +1525,13 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn rewrite_timeout_allows_long_selections() {
+        let text = "字".repeat(8000);
+        assert_eq!(super::text_model_timeout(&text, true).as_secs(), 120);
+        assert_eq!(super::text_model_timeout(&text, false).as_secs(), 45);
+    }
 
     #[test]
     fn blank_transcription_is_detected() {

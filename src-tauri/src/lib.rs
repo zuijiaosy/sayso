@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod accessibility;
 mod actions;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod apple_intelligence;
@@ -14,12 +16,16 @@ mod commands;
 mod focus_target;
 mod helpers;
 mod input;
+mod learning;
 mod llm_client;
+mod local_cleanup;
 mod managers;
 mod memory;
 mod overlay;
 mod paste_tx;
+mod personalization;
 pub mod portable;
+mod rewrite;
 mod secure_input;
 mod settings;
 mod shortcut;
@@ -732,6 +738,15 @@ pub fn run(cli_args: CliArgs) {
             commands::voice::set_session_translate_target,
             commands::voice::get_voice_session,
             commands::voice::retry_failed_translation,
+            commands::voice::retry_failed_recognition,
+            commands::voice::update_recording_limit_minutes,
+            personalization::running_apps,
+            personalization::identify_app,
+            personalization::update_app_rules,
+            personalization::update_phrases,
+            learning::get_learning,
+            learning::set_learning_enabled,
+            learning::delete_learned_word,
             commands::voice::copy_failed_translation_source,
             commands::voice::dismiss_translation_failure,
             commands::voice::set_overlay_picker_open,
@@ -1068,6 +1083,7 @@ pub fn run(cli_args: CliArgs) {
             // honors the runtime `--debug` override applied to `settings` above.
             WEBVIEW_LOG_STREAMING.store(settings.debug_mode, Ordering::Relaxed);
             let app_handle = app.handle().clone();
+            app.manage(learning::LearningState::load(&app_handle));
             app.manage(voice::VoiceSessionState::new(
                 settings.translate_target_language.clone(),
             ));

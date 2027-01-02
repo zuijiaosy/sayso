@@ -603,6 +603,58 @@ async retryFailedTranslation() : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async retryFailedRecognition() : Promise<void> {
+    await TAURI_INVOKE("retry_failed_recognition");
+},
+async updateRecordingLimitMinutes(minutes: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_recording_limit_minutes", { minutes }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async runningApps() : Promise<AppChoice[]> {
+    return await TAURI_INVOKE("running_apps");
+},
+async identifyApp(path: string) : Promise<AppChoice | null> {
+    return await TAURI_INVOKE("identify_app", { path });
+},
+async updateAppRules(rules: AppRule[]) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_app_rules", { rules }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async updatePhrases(phrases: Phrase[]) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_phrases", { phrases }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getLearning() : Promise<LearningSettings> {
+    return await TAURI_INVOKE("get_learning");
+},
+async setLearningEnabled(enabled: boolean) : Promise<Result<LearningSettings, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_learning_enabled", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async deleteLearnedWord(wrong: string | null) : Promise<Result<LearningSettings, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("delete_learned_word", { wrong }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 /**
  * Copy the untranslated source text so the user can handle it manually.
  */
@@ -1221,6 +1273,8 @@ translationFailedEvent: "translation-failed-event"
 
 /** user-defined types **/
 
+export type AppChoice = { name: string; bundle_id: string }
+export type AppRule = { bundle_id: string; name: string; mode: RuleMode; instruction: string; strip_period: boolean }
 /**
  * The container-level `serde(default)` (backed by the `Default` impl below)
  * guarantees every field — including ones added in the future — falls back to
@@ -1261,7 +1315,7 @@ whats_new_last_seen_version?: string; selected_model?: string; onboarding_comple
  * Which input channel to use on the selected microphone device.
  * None means "average all channels" (original behavior).
  */
-selected_channel?: number | null; clamshell_microphone?: string | null; selected_output_device?: string | null; translate_to_english?: boolean; selected_language?: string; overlay_position?: OverlayPosition; debug_mode?: boolean; log_level?: LogLevel; custom_words?: string[]; model_unload_timeout?: ModelUnloadTimeout; word_correction_threshold?: number; history_limit?: number; recording_retention_period?: RecordingRetentionPeriod; paste_method?: PasteMethod; clipboard_handling?: ClipboardHandling; auto_submit?: boolean; auto_submit_key?: AutoSubmitKey; post_process_enabled?: boolean; post_process_provider_id?: string; post_process_providers?: PostProcessProvider[]; post_process_api_keys?: SecretMap; post_process_models?: Partial<{ [key in string]: string }>; post_process_prompts?: LLMPrompt[]; post_process_selected_prompt_id?: string | null; mute_while_recording?: boolean; append_trailing_space?: boolean; app_language?: string; theme?: Theme; experimental_enabled?: boolean; lazy_stream_close?: boolean; keyboard_implementation?: KeyboardImplementation; show_tray_icon?: boolean; paste_delay_ms?: number; paste_delay_after_ms?: number; 
+selected_channel?: number | null; clamshell_microphone?: string | null; selected_output_device?: string | null; translate_to_english?: boolean; selected_language?: string; overlay_position?: OverlayPosition; debug_mode?: boolean; log_level?: LogLevel; custom_words?: string[]; model_unload_timeout?: ModelUnloadTimeout; word_correction_threshold?: number; app_rules?: AppRule[]; phrases?: Phrase[]; recording_limit_minutes?: number; history_limit?: number; recording_retention_period?: RecordingRetentionPeriod; paste_method?: PasteMethod; clipboard_handling?: ClipboardHandling; auto_submit?: boolean; auto_submit_key?: AutoSubmitKey; post_process_enabled?: boolean; post_process_provider_id?: string; post_process_providers?: PostProcessProvider[]; post_process_api_keys?: SecretMap; post_process_models?: Partial<{ [key in string]: string }>; post_process_prompts?: LLMPrompt[]; post_process_selected_prompt_id?: string | null; mute_while_recording?: boolean; append_trailing_space?: boolean; app_language?: string; theme?: Theme; experimental_enabled?: boolean; lazy_stream_close?: boolean; keyboard_implementation?: KeyboardImplementation; show_tray_icon?: boolean; paste_delay_ms?: number; paste_delay_after_ms?: number; 
 /**
  * Debug-gated ("beta") receipt-sequenced paste: restore the clipboard only
  * after the target app actually reads the transcript, instead of after a
@@ -1417,6 +1471,10 @@ export type DictationPostMode =
  */
 "off" | 
 /**
+ * Conservative deterministic cleanup, without a text model.
+ */
+"local" | 
+/**
  * Fix homophones, sentence breaks and punctuation only.
  */
 "fix" | 
@@ -1472,6 +1530,7 @@ export type EntryCost = { cost_nano: number;
  * False when part of the cost is unknown and so missing from `cost_nano`.
  */
 complete: boolean }
+export type FailedRecognition = { reason: string; entry_id: number | null }
 /**
  * A translation that could not be completed. Kept so the overlay can offer
  * retry / copy instead of silently pasting untranslated text.
@@ -1509,7 +1568,7 @@ export type GlmAsrSettings = { endpoint: string; model: string;
  */
 send_dictionary: boolean }
 export type GpuDeviceOption = { id: string; name: string; total_vram_mb: number }
-export type HistoryEntry = { id: number; 
+export type HistoryEntry = { is_rewrite: boolean; id: number; 
 /**
  * Empty once the recording has been cleaned up. The text is kept forever;
  * only the WAV is pruned, so an entry with no file name cannot be retried.
@@ -1544,6 +1603,8 @@ export type KeyboardDiagnosticReport = { secure_input_enabled: boolean; culprit_
 key_down: number; key_up: number; flags_changed: number; mouse: number; duration_ms: number }
 export type KeyboardImplementation = "tauri" | "handy_keys"
 export type LLMPrompt = { id: string; name: string; prompt: string }
+export type LearnedWord = { wrong: string; correct: string }
+export type LearningSettings = { enabled: boolean; words: LearnedWord[] }
 /**
  * The text model that polished or translated the transcript. Only present
  * when its output is what got inserted.
@@ -1641,6 +1702,7 @@ hours: number;
  */
 weekdays_only: boolean }
 export type PermissionAccess = "allowed" | "denied" | "unknown"
+export type Phrase = { trigger: string; expansion: string }
 export type PostProcessProvider = { id: string; label: string; base_url: string; allow_base_url_edit?: boolean; models_endpoint?: string | null; supports_structured_output?: boolean }
 export type Price = 
 /**
@@ -1664,6 +1726,7 @@ price: Price | null;
  */
 built_in: Price | null; edited: boolean }
 export type RecordingRetentionPeriod = "never" | "preserve_limit" | "days_3" | "weeks_2" | "months_3"
+export type RuleMode = "global" | "local" | "off" | "fix" | "polish" | "scene"
 export type SecretMap = Partial<{ [key in string]: string }>
 export type SecureInputStatus = { 
 /**
@@ -1709,7 +1772,7 @@ export type SessionMode =
  * Dictation rewritten with the user's own scene prompt (e.g. replies to
  * customers), on its own shortcut so everyday dictation stays light.
  */
-"scene"
+"scene" | "rewrite"
 /**
  * Mode and target for the session currently recording (or last started).
  */
@@ -1819,7 +1882,7 @@ export type VadBackend = "silero" | "earshot"
 /**
  * Current session mode, target language and any pending translation failure.
  */
-export type VoiceSessionSnapshot = { mode: SessionMode; target_language: string; failure: FailedTranslation | null }
+export type VoiceSessionSnapshot = { mode: SessionMode; target_language: string; failure: FailedTranslation | null; recognition: FailedRecognition | null }
 export type WindowsMicrophonePermissionStatus = { supported: boolean; overall_access: PermissionAccess; device_access: PermissionAccess; app_access: PermissionAccess; desktop_app_access: PermissionAccess }
 
 /** tauri-specta globals **/

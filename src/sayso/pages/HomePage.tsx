@@ -1,3 +1,4 @@
+import { platform } from "@tauri-apps/plugin-os";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -152,7 +153,8 @@ export const HomePage: React.FC = () => {
   const anyFn =
     usesFn(settings?.bindings?.transcribe?.current_binding) ||
     usesFn(settings?.bindings?.translate?.current_binding) ||
-    usesFn(settings?.bindings?.scene?.current_binding);
+    usesFn(settings?.bindings?.scene?.current_binding) ||
+    usesFn(settings?.bindings?.rewrite?.current_binding);
 
   return (
     <Page title={t("sayso.nav.home")}>
@@ -177,6 +179,14 @@ export const HomePage: React.FC = () => {
         >
           <ShortcutField bindingId="scene" />
         </Row>
+        {platform() === "macos" && (
+          <Row
+            title={t("sayso.shortcuts.rewrite.title")}
+            description={t("sayso.shortcuts.rewrite.description")}
+          >
+            <ShortcutField bindingId="rewrite" />
+          </Row>
+        )}
         <Row
           title={t("sayso.shortcuts.activation.title")}
           description={t("sayso.shortcuts.activation.description")}

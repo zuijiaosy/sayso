@@ -72,7 +72,7 @@ static OVERLAY_LAST_STATE: std::sync::Mutex<String> = std::sync::Mutex::new(Stri
 
 /// Overlay window size (logical) for a given UI state.
 fn overlay_dimensions(state: &str) -> (f64, f64) {
-    if state == "translate_failed" {
+    if matches!(state, "translate_failed" | "asr_failed") {
         return (OVERLAY_FAILURE_WIDTH, OVERLAY_FAILURE_HEIGHT);
     }
     if state.starts_with("copied_") {
@@ -97,7 +97,10 @@ fn overlay_dimensions(state: &str) -> (f64, f64) {
 /// resize it in place (Fn held, then Left Shift or Left Option).
 pub fn set_overlay_session_mode(app_handle: &AppHandle, mode: crate::voice::SessionMode) {
     use crate::voice::SessionMode;
-    let has_row = matches!(mode, SessionMode::Translate | SessionMode::Scene);
+    let has_row = matches!(
+        mode,
+        SessionMode::Translate | SessionMode::Scene | SessionMode::Rewrite
+    );
     let changed = OVERLAY_TRANSLATE_MODE.swap(has_row, Ordering::SeqCst) != has_row;
     if mode != SessionMode::Translate {
         OVERLAY_PICKER_OPEN.store(false, Ordering::SeqCst);
@@ -155,16 +158,6 @@ pub fn show_copied_notice(app_handle: &AppHandle, reason: crate::focus_target::C
     OVERLAY_PICKER_OPEN.store(false, Ordering::SeqCst);
     OVERLAY_TRANSLATE_MODE.store(false, Ordering::SeqCst);
     show_overlay_state(app_handle, state);
-    let handle = app_handle.clone();
-    std::thread::spawn(move || {
-        // Wait for the show to land, then hide unless a newer session showed.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let shown = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(COPIED_NOTICE_DURATION_MS));
-        if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) == shown {
-            hide_recording_overlay(&handle);
-        }
-    });
 }
 
 /// Shows the translation failure card (source text + retry / copy).
@@ -596,7 +589,7 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
     }
 }
 
-fn show_overlay_state(app_handle: &AppHandle, state: &str) {
+pub(crate) fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     // Whether the overlay shows at all is governed by overlay_style; position
     // only chooses Top vs Bottom placement. Checked here (off the main thread)
     // so the common overlay-disabled case never pays for a main-thread hop.
@@ -627,7 +620,19 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
         // Invalidate any delayed hide still in flight from a previous session
         // (see `hide_recording_overlay`).
-        OVERLAY_SHOW_GENERATION.fetch_add(1, Ordering::SeqCst);
+        let shown = OVERLAY_SHOW_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        if state.starts_with("copied_") {
+            let handle = app_handle.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(COPIED_NOTICE_DURATION_MS));
+                let app = handle.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) == shown {
+                        hide_recording_overlay(&app);
+                    }
+                });
+            });
+        }
 
         #[cfg(target_os = "linux")]
         let shown_with_layer_shell = if LAYER_SHELL_ACTIVE.load(Ordering::SeqCst) {

@@ -1,4 +1,6 @@
 import React from "react";
+import { SlidersHorizontal } from "lucide-react";
+import { PersonalizationPage } from "./pages/PersonalizationPage";
 import { useTranslation } from "react-i18next";
 import { BookOpen, Cpu, Gauge, History, Mic, Settings } from "lucide-react";
 import SecureInputWarning from "@/components/SecureInputWarning";
@@ -16,6 +18,7 @@ export type PageId =
   | "usage"
   | "models"
   | "dictionary"
+  | "personalization"
   | "settings";
 
 const NAV: { id: PageId; icon: React.ReactNode }[] = [
@@ -24,6 +27,7 @@ const NAV: { id: PageId; icon: React.ReactNode }[] = [
   { id: "usage", icon: <Gauge size={17} /> },
   { id: "models", icon: <Cpu size={17} /> },
   { id: "dictionary", icon: <BookOpen size={17} /> },
+  { id: "personalization", icon: <SlidersHorizontal size={17} /> },
 ];
 
 const PAGES: Record<PageId, React.FC> = {
@@ -32,6 +36,7 @@ const PAGES: Record<PageId, React.FC> = {
   usage: UsagePage,
   models: ModelsPage,
   dictionary: DictionaryPage,
+  personalization: PersonalizationPage,
   settings: SettingsPage,
 };
 

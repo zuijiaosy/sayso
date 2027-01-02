@@ -785,12 +785,15 @@ const TextModelBody: React.FC = () => {
           onChange={(value) => void updateSetting("dictation_post_mode", value)}
           options={[
             { value: "off", label: t("sayso.models.text.mode.off") },
+            { value: "local", label: t("sayso.models.text.mode.local") },
             { value: "fix", label: t("sayso.models.text.mode.fix") },
             { value: "polish", label: t("sayso.models.text.mode.polish") },
           ]}
         />
       </Row>
-      {mode !== "off" && <DictationPromptEditor key={mode} which={mode} />}
+      {mode !== "off" && mode !== "local" && (
+        <DictationPromptEditor key={mode} which={mode} />
+      )}
       <DictationPromptEditor which="scene" />
     </>
   );

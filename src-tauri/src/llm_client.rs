@@ -370,6 +370,7 @@ pub async fn send_chat_completion(
         None,
         None,
         disable_reasoning,
+        false,
         log,
     )
     .await
@@ -394,6 +395,7 @@ pub async fn send_chat_completion_with_schema(
     system_prompt: Option<String>,
     json_schema: Option<Value>,
     disable_reasoning: bool,
+    private_selection: bool,
     log: &CallLog,
 ) -> Result<ChatCompletion, String> {
     let base_url = provider.base_url.trim_end_matches('/');
@@ -450,7 +452,15 @@ pub async fn send_chat_completion_with_schema(
 
     let local = is_this_computer(&url);
     let mut call = log.start(CallKind::Llm, &provider.id, model, local);
-    let mut response = match client.post(&url).json(&request_body).send().await {
+    let post = |body: &ChatCompletionRequest| {
+        let request = client.post(&url).json(body);
+        if private_selection {
+            request.timeout(std::time::Duration::from_secs(120))
+        } else {
+            request
+        }
+    };
+    let mut response = match post(&request_body).send().await {
         Ok(response) => response,
         Err(e) => {
             call.failed(&e);
@@ -476,13 +486,14 @@ pub async fn send_chat_completion_with_schema(
         });
         info!(
             "Endpoint rejected request with reasoning disabled (status {}): {}. Retrying without reasoning fields",
-            status, error_text
+            status,
+            if private_selection { "[redacted]" } else { &error_text }
         );
 
         request_body.reasoning = ReasoningParams::default();
         call.http_error(status.as_u16());
         call = log.start(CallKind::Llm, &provider.id, model, local);
-        response = match client.post(&url).json(&request_body).send().await {
+        response = match post(&request_body).send().await {
             Ok(response) => response,
             Err(e) => {
                 call.failed(&e);
@@ -876,6 +887,7 @@ mod tests {
             Some("reply with pong".into()),
             None,
             true,
+            false,
             &CallLog::default(),
         ));
         let err = result.expect_err("an invalid key must fail");
@@ -935,6 +947,7 @@ mod tests {
             Some("reply with pong".into()),
             None,
             true,
+            false,
             &CallLog::default(),
         ));
         let err = result.expect_err("an invalid key must fail");

@@ -93,10 +93,50 @@ impl SaysoPasteProvider {
     }
 }
 
+pub(crate) enum Snapshot {
+    All(super::pasteboard::Items),
+    Text(String),
+    Image(tauri::image::Image<'static>),
+    Empty,
+}
+
+impl Snapshot {
+    pub(crate) fn capture(app: &AppHandle) -> Self {
+        let board = NSPasteboard::generalPasteboard();
+        if let Some(items) = super::pasteboard::read(&board, super::pasteboard::LIMIT) {
+            return Self::All(items);
+        }
+        let clipboard = app.clipboard();
+        if let Some(text) = clipboard.read_text().ok().filter(|t| !t.is_empty()) {
+            Self::Text(text)
+        } else if let Ok(image) = clipboard.read_image() {
+            Self::Image(image.to_owned())
+        } else {
+            Self::Empty
+        }
+    }
+
+    pub(crate) fn restore(&self, app: &AppHandle, count: NSInteger) {
+        let board = NSPasteboard::generalPasteboard();
+        if board.changeCount() != count {
+            return;
+        }
+        let clipboard = app.clipboard();
+        let restored = match self {
+            Self::All(items) => super::pasteboard::write(&board, items, count),
+            Self::Text(text) => clipboard.write_text(text).is_ok(),
+            Self::Image(image) => clipboard.write_image(image).is_ok(),
+            Self::Empty => clipboard.clear().is_ok(),
+        };
+        if !restored {
+            error!("Could not restore clipboard");
+        }
+    }
+}
+
 struct MacPending {
     state: Arc<Mutex<TxState>>,
-    saved_text: Option<String>,
-    saved_image: Option<tauri::image::Image<'static>>,
+    snapshot: Snapshot,
     change_count: NSInteger,
     provider: Option<Retained<SaysoPasteProvider>>,
     auto_submit: bool,
@@ -165,15 +205,7 @@ fn settle(
         let _ = app_handle.clipboard().write_text(&p.transcript);
         info!("[reliable-paste] left transcript on clipboard as plain text");
     } else {
-        let clipboard = app_handle.clipboard();
-        if let Some(text) = &p.saved_text {
-            let _ = clipboard.write_text(text);
-        } else if let Some(image) = &p.saved_image {
-            let _ = clipboard.write_image(image);
-        } else {
-            let _ = clipboard.clear();
-        }
-        info!("[reliable-paste] restored previous clipboard");
+        p.snapshot.restore(app_handle, p.change_count);
     }
 
     // Release the owner; any outstanding promise dies with the pasteboard
@@ -183,7 +215,7 @@ fn settle(
 
 /// If a previous transaction is still holding the clipboard, settle it now so
 /// the caller's snapshot captures the user's original clipboard content.
-fn flush_pending(app_handle: &AppHandle, enigo: &mut enigo::Enigo) {
+pub(crate) fn flush_pending(app_handle: &AppHandle, enigo: &mut enigo::Enigo) {
     let previous = match PENDING.lock() {
         Ok(mut slot) => slot.take(),
         Err(_) => None,
@@ -266,15 +298,7 @@ pub(super) fn run(
     // user's original clipboard, not the previous transcript.
     flush_pending(app_handle, enigo);
 
-    let clipboard = app_handle.clipboard();
-    let saved_text = clipboard.read_text().ok().filter(|t| !t.is_empty());
-    // Only probe for an image when there is no text; reading an image decodes
-    // the full bitmap (mirrors the legacy path).
-    let saved_image = if saved_text.is_none() {
-        clipboard.read_image().ok().map(|image| image.to_owned())
-    } else {
-        None
-    };
+    let snapshot = Snapshot::capture(app_handle);
 
     let state = Arc::new(Mutex::new(TxState::new()));
     let provider = SaysoPasteProvider::new(state.clone(), text.to_string());
@@ -317,8 +341,7 @@ pub(super) fn run(
 
     let pending = Arc::new(Mutex::new(MacPending {
         state,
-        saved_text,
-        saved_image,
+        snapshot,
         change_count,
         provider: Some(provider),
         auto_submit,

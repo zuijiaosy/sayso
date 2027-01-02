@@ -75,7 +75,7 @@ mod macos {
     /// TIS APIs must run on the main thread. Paste itself runs on a worker,
     /// but its Enigo calls go through `clipboard::with_enigo`, which hops to
     /// the main thread before reaching this function.
-    fn resolve_command_v_keycode() -> Result<u16, String> {
+    pub(super) fn resolve_command_keycode(letter: u8) -> Result<u16, String> {
         // SAFETY: This function is called on the macOS main thread. The returned
         // source follows the Create Rule and is released by InputSource::drop.
         let source = InputSource(unsafe { TISCopyCurrentKeyboardLayoutInputSource() });
@@ -124,15 +124,17 @@ mod macos {
                 )
             };
 
-            status == 0 && length == 1 && chars[0] == u16::from(b'v')
+            status == 0 && length == 1 && chars[0] == u16::from(letter)
         })
-        .ok_or_else(|| "could not map Cmd+V in the current macOS keyboard layout".to_string())?;
+        .ok_or_else(|| {
+            "could not map Command shortcut in the current macOS keyboard layout".to_string()
+        })?;
 
         Ok(keycode)
     }
 
     pub(super) fn command_v_key() -> Key {
-        match resolve_command_v_keycode() {
+        match resolve_command_keycode(b'v') {
             Ok(keycode) => {
                 debug!("Resolved Cmd+V for the active macOS layout to keycode {keycode}");
                 Key::Other(u32::from(keycode))
@@ -272,4 +274,26 @@ pub fn paste_text_direct(enigo: &mut Enigo, text: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to send text directly: {}", e))?;
 
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn copy_selection(enigo: &mut Enigo) -> Result<(), String> {
+    let key = Key::Other(u32::from(macos::resolve_command_keycode(b'c')?));
+    enigo
+        .key(Key::Meta, enigo::Direction::Press)
+        .map_err(|e| e.to_string())?;
+    let sent = enigo.key(key, enigo::Direction::Click);
+    let released = enigo.key(Key::Meta, enigo::Direction::Release);
+    sent.and(released).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "macos")]
+pub fn modifiers_held() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceFlagsState(state: i32) -> u64;
+    }
+    // SAFETY: combined session state (0) takes no pointers. Ignore caps lock.
+    let flags = unsafe { CGEventSourceFlagsState(0) };
+    flags & ((1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 23)) != 0
 }

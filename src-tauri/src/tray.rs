@@ -673,6 +673,7 @@ mod tests {
 
     fn build_entry(transcription: &str, post_processed: Option<&str>) -> HistoryEntry {
         HistoryEntry {
+            is_rewrite: false,
             id: 1,
             file_name: "sayso-1.wav".to_string(),
             timestamp: 0,

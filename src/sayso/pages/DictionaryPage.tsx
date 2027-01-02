@@ -1,3 +1,5 @@
+import { platform } from "@tauri-apps/plugin-os";
+import { LearningPanel } from "./LearningPanel";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -116,6 +118,7 @@ export const DictionaryPage: React.FC = () => {
       description={t("sayso.dictionary.description")}
       fill
     >
+      {platform() === "macos" && <LearningPanel />}
       <Section
         fill
         icon={<BookOpen size={20} />}

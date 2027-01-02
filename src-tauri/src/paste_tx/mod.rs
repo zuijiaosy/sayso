@@ -38,7 +38,9 @@
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
+#[cfg(target_os = "macos")]
+mod pasteboard;
 #[cfg(target_os = "windows")]
 mod windows;
 

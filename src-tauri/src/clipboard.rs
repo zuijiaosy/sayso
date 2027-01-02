@@ -66,6 +66,99 @@ fn write_text_to_clipboard(app_handle: &AppHandle, text: &str) -> Result<(), Str
         .map_err(|e| format!("Failed to write to clipboard: {}", e))
 }
 
+/// Called by the paste worker when the result should stay on the clipboard.
+pub(crate) fn copy_result(app_handle: &AppHandle, text: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let app = app_handle.clone();
+        let text = text.to_owned();
+        with_enigo(app_handle, move |enigo| {
+            crate::paste_tx::macos::flush_pending(&app, enigo);
+            write_text_to_clipboard(&app, &text)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    write_text_to_clipboard(app_handle, text)
+}
+
+/// Fallback for applications that explicitly lack AXSelectedText. Never
+/// clear the board to detect a copy. Restore only the change we observed.
+#[cfg(target_os = "macos")]
+pub(crate) fn selected_text(
+    app: &AppHandle,
+    target: &crate::focus_target::FrontApp,
+    expected_range: crate::rewrite::TextRange,
+    cancelled: impl Fn() -> bool,
+) -> Result<String, &'static str> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    for _ in 0..75 {
+        if cancelled() {
+            return Err("selectionUnavailable");
+        }
+        if !input::modifiers_held() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if input::modifiers_held() || cancelled() || !crate::rewrite::same_target(target, true) {
+        return Err("selectionUnavailable");
+    }
+    match crate::accessibility::selection(target.pid)? {
+        crate::rewrite::Source::Copy(range) if range == expected_range => {}
+        _ => return Err("selectionUnavailable"),
+    }
+    if cancelled() {
+        return Err("selectionUnavailable");
+    }
+    let handle = app.clone();
+    let pid = target.pid;
+    let (snapshot, before) = with_enigo(app, move |enigo| {
+        crate::paste_tx::macos::flush_pending(&handle, enigo);
+        let board = NSPasteboard::generalPasteboard();
+        let before = board.changeCount();
+        let snapshot = crate::paste_tx::macos::Snapshot::capture(&handle);
+        if board.changeCount() != before
+            || input::modifiers_held()
+            || crate::secure_input::is_enabled_now()
+            || crate::focus_target::frontmost_app().map(|a| a.pid) != Some(pid)
+        {
+            return Err("selectionUnavailable".into());
+        }
+        input::copy_selection(enigo)?;
+        Ok((snapshot, before))
+    })
+    .map_err(|_| "selectionUnavailable")?;
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(15));
+        let count = with_enigo(app, |_| Ok(NSPasteboard::generalPasteboard().changeCount()))
+            .map_err(|_| "selectionUnavailable")?;
+        if count == before {
+            continue;
+        }
+        let handle = app.clone();
+        let copied = with_enigo(app, move |_| {
+            let board = NSPasteboard::generalPasteboard();
+            if board.changeCount() != count {
+                return Ok(None);
+            }
+            // SAFETY: AppKit exposes the immutable plain text type as a static.
+            let text = board
+                .stringForType(unsafe { NSPasteboardTypeString })
+                .map(|s| s.to_string());
+            snapshot.restore(&handle, count);
+            Ok(text)
+        })
+        .map_err(|_| "selectionUnavailable")?
+        .ok_or("emptySelection")?;
+        if cancelled() || !crate::rewrite::same_target(target, true) {
+            return Err("selectionUnavailable");
+        }
+        return Ok(copied);
+    }
+    Err("emptySelection")
+}
+
 fn finish_clipboard_paste(
     paste_result: Result<(), String>,
     paste_delay_after_ms: u64,
@@ -83,26 +176,51 @@ fn paste_via_clipboard(
     paste_method: &PasteMethod,
     paste_delay_ms: u64,
     paste_delay_after_ms: u64,
+    cancelled: &impl Fn() -> bool,
+    #[cfg(target_os = "macos")] preserve_transcript: bool,
 ) -> Result<(), String> {
-    let clipboard = app_handle.clipboard();
-    let saved_text = clipboard.read_text().ok().filter(|t| !t.is_empty());
-    // Only probe for an image when there is no text to restore. Text is by far the
-    // common case, and reading an image decodes the full bitmap, so this keeps the
-    // text path exactly as cheap as it was before.
-    let saved_image = if saved_text.is_none() {
-        clipboard.read_image().ok().map(|image| image.to_owned())
-    } else {
-        None
+    #[cfg(target_os = "macos")]
+    let (snapshot, count) = {
+        let app = app_handle.clone();
+        let text = text.to_owned();
+        with_enigo(app_handle, move |enigo| {
+            crate::paste_tx::macos::flush_pending(&app, enigo);
+            let snapshot = crate::paste_tx::macos::Snapshot::capture(&app);
+            write_text_to_clipboard(&app, &text)?;
+            Ok((
+                snapshot,
+                objc2_app_kit::NSPasteboard::generalPasteboard().changeCount(),
+            ))
+        })?
     };
+    #[cfg(not(target_os = "macos"))]
+    let (clipboard, saved_text, saved_image) = {
+        let clipboard = app_handle.clipboard();
+        let saved_text = clipboard.read_text().ok().filter(|t| !t.is_empty());
+        // Only probe for an image when there is no text to restore. Text is by far the
+        // common case, and reading an image decodes the full bitmap, so this keeps the
+        // text path exactly as cheap as it was before.
+        let saved_image = if saved_text.is_none() {
+            clipboard.read_image().ok().map(|image| image.to_owned())
+        } else {
+            None
+        };
 
-    // Write text to clipboard first
-    write_text_to_clipboard(app_handle, text)?;
+        // Write text to clipboard first
+        write_text_to_clipboard(app_handle, text)?;
+
+        (clipboard, saved_text, saved_image)
+    };
 
     std::thread::sleep(Duration::from_millis(paste_delay_ms));
 
     // Capture key injection errors so the original clipboard is restored before
     // propagating them to the caller.
+    let skip = cancelled();
     let paste_result = (|| -> Result<(), String> {
+        if skip {
+            return Ok(());
+        }
         // Send paste key combo
         #[cfg(target_os = "linux")]
         let key_combo_sent = try_send_key_combo_linux(paste_method)?;
@@ -126,7 +244,22 @@ fn paste_via_clipboard(
         Ok(())
     })();
 
+    #[cfg(target_os = "macos")]
+    let keep = preserve_transcript && !skip && paste_result.is_ok();
     finish_clipboard_paste(paste_result, paste_delay_after_ms, || {
+        #[cfg(target_os = "macos")]
+        {
+            let app = app_handle.clone();
+            if let Err(e) = with_enigo(app_handle, move |_| {
+                if !keep {
+                    snapshot.restore(&app, count);
+                }
+                Ok(())
+            }) {
+                log::warn!("Clipboard restore unavailable: {e}");
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         // Restore original clipboard content even when key injection failed.
         // Text takes priority so this path stays identical to the previous behavior;
         // an image is only restored when the clipboard held no text at all, which is
@@ -803,9 +936,21 @@ fn should_send_auto_submit(auto_submit: bool, paste_method: PasteMethod) -> bool
 /// Pastes `text` into the focused application. Call it from a worker thread,
 /// never the main thread: it sleeps between steps, and only the input
 /// injection hops to the main thread (see `with_enigo`).
-pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
+pub fn paste(
+    text: String,
+    app_handle: AppHandle,
+    cancelled: impl Fn() -> bool,
+    rewrite: bool,
+) -> Result<Option<String>, String> {
     let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let settings = get_settings(&app_handle);
+    if cancelled() {
+        return Ok(None);
+    }
+    let mut settings = get_settings(&app_handle);
+    if rewrite {
+        settings.auto_submit = false;
+        settings.append_trailing_space = false;
+    }
     let paste_method = settings.paste_method;
     let paste_delay_ms = settings.paste_delay_ms;
     let paste_delay_after_ms = settings.paste_delay_after_ms;
@@ -844,7 +989,7 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             if settings.reliable_paste {
                 // Runs entirely on the main thread, as it requires.
-                let (text, app) = (text.clone(), app_handle.clone());
+                let (payload, app) = (text.clone(), app_handle.clone());
                 let (auto_submit, auto_submit_key, clipboard_handling) = (
                     settings.auto_submit,
                     settings.auto_submit_key,
@@ -852,7 +997,7 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
                 );
                 let reliable_result = with_enigo(&app_handle, move |enigo| {
                     crate::paste_tx::try_reliable_paste(
-                        &text,
+                        &payload,
                         &app,
                         &paste_method,
                         enigo,
@@ -862,18 +1007,24 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
                     )
                 });
                 match reliable_result {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => return Ok(Some(text)),
                     Err(e) => {
                         log::warn!("Reliable paste unavailable ({e}); falling back to legacy paste")
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
+            let preserve_transcript =
+                settings.clipboard_handling == ClipboardHandling::CopyToClipboard;
             paste_via_clipboard(
                 &text,
                 &app_handle,
                 &paste_method,
                 paste_delay_ms,
                 paste_delay_after_ms,
+                &cancelled,
+                #[cfg(target_os = "macos")]
+                preserve_transcript,
             )?
         }
         PasteMethod::ExternalScript => {
@@ -886,6 +1037,9 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
         }
     }
 
+    if cancelled() {
+        return Ok(None);
+    }
     if should_send_auto_submit(settings.auto_submit, paste_method) {
         std::thread::sleep(Duration::from_millis(50));
         let auto_submit_key = settings.auto_submit_key;
@@ -898,10 +1052,19 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
 
     // After pasting, optionally copy to clipboard based on settings
     if settings.clipboard_handling == ClipboardHandling::CopyToClipboard {
-        write_text_to_clipboard(&app_handle, &text)?;
+        // macOS legacy paste already left the text in place. Rewriting it here
+        // could clobber an intervening user copy.
+        #[cfg(target_os = "macos")]
+        if matches!(
+            paste_method,
+            PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert
+        ) {
+            return Ok(Some(text));
+        }
+        copy_result(&app_handle, &text)?;
     }
 
-    Ok(())
+    Ok((paste_method != PasteMethod::None).then_some(text))
 }
 
 #[cfg(test)]

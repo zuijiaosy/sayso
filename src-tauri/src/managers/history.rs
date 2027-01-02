@@ -86,12 +86,15 @@ static MIGRATIONS: &[M] = &[
         CREATE INDEX model_calls_entry ON model_calls(entry_id);
         ALTER TABLE transcription_history ADD COLUMN calls_recorded BOOLEAN NOT NULL DEFAULT 0;",
     ),
+    M::up("ALTER TABLE transcription_history ADD COLUMN session_mode TEXT;
+           ALTER TABLE transcription_history ADD COLUMN target_language TEXT;"),
+    M::up("ALTER TABLE transcription_history ADD COLUMN bundle_id TEXT;"),
 ];
 
 /// Every column of `transcription_history` that `map_history_entry` reads, plus
 /// the entry's cost from `model_calls`. Kept in one place so a new column only has to be added once.
 const ENTRY_COLUMNS: &str = "id, file_name, timestamp, saved, title, transcription_text, \
-     post_processed_text, post_process_prompt, post_process_requested, mode, audio_ms, \
+     post_processed_text, post_process_prompt, post_process_requested, mode, session_mode, audio_ms, \
      asr_provider, asr_model, asr_input_tokens, asr_output_tokens, asr_ms, \
      llm_provider, llm_model, llm_input_tokens, llm_output_tokens, llm_ms, \
      (SELECT COALESCE(SUM(cost_nano), 0) FROM model_calls \
@@ -130,6 +133,7 @@ pub struct EntryCost {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
 pub struct HistoryEntry {
+    pub is_rewrite: bool,
     pub id: i64,
     /// Empty once the recording has been cleaned up. The text is kept forever;
     /// only the WAV is pruned, so an entry with no file name cannot be retried.
@@ -156,12 +160,15 @@ pub struct HistoryEntry {
 /// are assigned on save.
 #[derive(Clone, Debug)]
 pub struct NewHistoryEntry {
+    pub phrase: bool,
+    pub bundle_id: Option<String>,
     pub file_name: String,
     pub transcription_text: String,
     pub post_process_requested: bool,
     pub post_processed_text: Option<String>,
     pub post_process_prompt: Option<String>,
     pub mode: SessionMode,
+    pub target_language: String,
     pub audio_ms: i64,
     pub asr: Option<AsrTrace>,
     pub llm: Option<LlmTrace>,
@@ -333,11 +340,19 @@ impl Drop for CallSession {
     }
 }
 
+fn preserve_on_failure(entry: &HistoryEntry) -> bool {
+    !entry.transcription_text.trim().is_empty()
+        || entry
+            .post_processed_text
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
 fn mode_to_str(mode: SessionMode) -> &'static str {
     match mode {
         // A scene dictation is still a dictation for history and usage; its
         // saved prompt shows which one ran.
-        SessionMode::Dictate | SessionMode::Scene => "dictate",
+        SessionMode::Dictate | SessionMode::Scene | SessionMode::Rewrite => "dictate",
         SessionMode::Translate => "translate",
     }
 }
@@ -359,6 +374,8 @@ fn kind_from_str(value: &str) -> CallKind {
 fn mode_from_str(value: &str) -> SessionMode {
     match value {
         "translate" => SessionMode::Translate,
+        "scene" => SessionMode::Scene,
+        "rewrite" => SessionMode::Rewrite,
         _ => SessionMode::Dictate,
     }
 }
@@ -506,6 +523,7 @@ impl HistoryManager {
     fn map_history_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         Ok(HistoryEntry {
             id: row.get("id")?,
+            is_rewrite: row.get::<_, Option<String>>("session_mode")?.as_deref() == Some("rewrite"),
             file_name: row.get("file_name")?,
             timestamp: row.get("timestamp")?,
             saved: row.get("saved")?,
@@ -555,11 +573,19 @@ impl HistoryManager {
 
     /// Roll a new entry into `usage_daily`. Entries saved with no text are
     /// failures kept for retry, so they must not count towards usage.
+    #[cfg(test)]
     fn record_usage_with_conn(conn: &Connection, entry: &HistoryEntry) -> Result<()> {
-        let text = entry
-            .post_processed_text
-            .as_deref()
-            .unwrap_or(&entry.transcription_text);
+        Self::record_output_usage(conn, entry, false)
+    }
+    fn record_output_usage(conn: &Connection, entry: &HistoryEntry, phrase: bool) -> Result<()> {
+        let text = if entry.is_rewrite || phrase {
+            &entry.transcription_text
+        } else {
+            entry
+                .post_processed_text
+                .as_deref()
+                .unwrap_or(&entry.transcription_text)
+        };
         if text.trim().is_empty() {
             return Ok(());
         }
@@ -802,8 +828,9 @@ impl HistoryManager {
 
         let mut conn = self.get_connection()?;
         let tx = conn.transaction()?;
+        let phrase = new.phrase;
         let entry = Self::insert_entry_with_conn(&tx, new, timestamp, title)?;
-        Self::record_usage_with_conn(&tx, &entry)?;
+        Self::record_output_usage(&tx, &entry, phrase)?;
         Self::insert_calls_with_conn(&tx, Some(entry.id), &calls.snapshot(), &self.prices())?;
         // Read it back, now that its calls give it a cost.
         let entry = Self::entry_with_conn(&tx, entry.id)?;
@@ -856,9 +883,9 @@ impl HistoryManager {
                 llm_input_tokens,
                 llm_output_tokens,
                 llm_ms,
-                calls_recorded
+                calls_recorded, session_mode, target_language, bundle_id
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                      ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, 1)",
+                      ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, 1, ?21, ?22, ?23)",
             params![
                 &new.file_name,
                 timestamp,
@@ -880,11 +907,21 @@ impl HistoryManager {
                 llm.input_tokens,
                 llm.output_tokens,
                 llm.ms,
+                if new.mode == SessionMode::Rewrite {
+                    "rewrite"
+                } else if new.mode == SessionMode::Scene {
+                    "scene"
+                } else {
+                    mode_to_str(new.mode)
+                },
+                new.target_language,
+                new.bundle_id,
             ],
         )?;
 
         Ok(HistoryEntry {
             id: conn.last_insert_rowid(),
+            is_rewrite: new.mode == SessionMode::Rewrite,
             file_name: new.file_name,
             timestamp,
             saved: false,
@@ -903,6 +940,20 @@ impl HistoryManager {
         })
     }
 
+    pub fn retry_context(&self, id: i64) -> Result<(SessionMode, Option<String>, Option<String>)> {
+        Self::retry_context_with_conn(&self.get_connection()?, id)
+    }
+
+    fn retry_context_with_conn(
+        conn: &Connection,
+        id: i64,
+    ) -> Result<(SessionMode, Option<String>, Option<String>)> {
+        Ok(conn.query_row(
+            "SELECT COALESCE(session_mode, mode), target_language, bundle_id FROM transcription_history WHERE id = ?1",
+            [id], |row| Ok((mode_from_str(&row.get::<_, String>(0)?), row.get(1)?,row.get(2)?)),
+        )?)
+    }
+
     /// Update an existing history entry with new transcription results (used by
     /// retry). The route columns are overwritten too, so a retry that skips the
     /// text model clears the old one.
@@ -915,10 +966,20 @@ impl HistoryManager {
         post_process_prompt: Option<String>,
         asr: Option<AsrTrace>,
         llm: Option<LlmTrace>,
+        failed_processing: bool,
+        phrase: bool,
         calls: &CallLog,
     ) -> Result<HistoryEntry> {
         let mut conn = self.get_connection()?;
-        let tx = conn.transaction()?;
+        // Check inside the write transaction: a second retry may already have
+        // recovered the row. CallSession still persists the new bill on drop.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if failed_processing {
+            let existing = Self::entry_with_conn(&tx, id)?;
+            if preserve_on_failure(&existing) {
+                return Ok(existing);
+            }
+        }
         Self::update_transcription_with_conn(
             &tx,
             id,
@@ -927,6 +988,7 @@ impl HistoryManager {
             post_process_prompt,
             asr.as_ref(),
             llm.as_ref(),
+            phrase,
         )?;
         Self::insert_calls_with_conn(&tx, Some(id), &calls.snapshot(), &self.prices())?;
         let entry = Self::entry_with_conn(&tx, id)?;
@@ -946,6 +1008,7 @@ impl HistoryManager {
         Ok(entry)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_transcription_with_conn(
         conn: &Connection,
         id: i64,
@@ -954,7 +1017,9 @@ impl HistoryManager {
         post_process_prompt: Option<String>,
         asr: Option<&AsrTrace>,
         llm: Option<&LlmTrace>,
+        phrase: bool,
     ) -> Result<HistoryEntry> {
+        let previous = Self::entry_with_conn(conn, id)?;
         let asr = TraceColumns::asr(asr);
         let llm = TraceColumns::llm(llm);
         let updated = conn.execute(
@@ -995,7 +1060,11 @@ impl HistoryManager {
             return Err(anyhow!("History entry {} not found", id));
         }
 
-        Self::entry_with_conn(conn, id)
+        let entry = Self::entry_with_conn(conn, id)?;
+        if previous.transcription_text.trim().is_empty() {
+            Self::record_output_usage(conn, &entry, phrase)?;
+        }
+        Ok(entry)
     }
 
     fn entry_with_conn(conn: &Connection, id: i64) -> Result<HistoryEntry> {
@@ -1375,6 +1444,7 @@ mod tests {
     ) -> HistoryEntry {
         HistoryEntry {
             id: 0,
+            is_rewrite: false,
             file_name: String::new(),
             timestamp,
             saved: false,
@@ -1394,11 +1464,14 @@ mod tests {
     fn new_entry(text: &str) -> NewHistoryEntry {
         NewHistoryEntry {
             file_name: "sayso-1.wav".into(),
+            phrase: false,
             transcription_text: text.into(),
             post_process_requested: true,
             post_processed_text: Some(format!("{text}!")),
             post_process_prompt: Some("prompt".into()),
             mode: SessionMode::Dictate,
+            target_language: "fr".into(),
+            bundle_id: Some("example.app".into()),
             audio_ms: 1200,
             asr: Some(AsrTrace {
                 provider: "dashscope".into(),
@@ -1469,6 +1542,105 @@ mod tests {
     }
 
     #[test]
+    fn failed_reprocessing_only_writes_to_an_empty_row() {
+        for mode in [
+            SessionMode::Translate,
+            SessionMode::Dictate,
+            SessionMode::Scene,
+        ] {
+            assert!(preserve_on_failure(&entry_for_usage(
+                1,
+                "old",
+                Some("polished"),
+                mode,
+                0
+            )));
+            assert!(preserve_on_failure(&entry_for_usage(
+                1, "old", None, mode, 0
+            )));
+            assert!(!preserve_on_failure(&entry_for_usage(1, "", None, mode, 0)));
+        }
+    }
+
+    #[test]
+    fn phrase_usage_counts_the_spoken_trigger() {
+        let conn = setup_conn();
+        let entry = entry_for_usage(
+            1,
+            "Hi",
+            Some("a much longer expansion"),
+            SessionMode::Dictate,
+            1,
+        );
+        HistoryManager::record_output_usage(&conn, &entry, true).unwrap();
+        assert_eq!(
+            HistoryManager::get_usage_days_with_conn(&conn, None).unwrap()[0].chars,
+            2
+        );
+    }
+
+    #[test]
+    fn rewrite_history_counts_instructions_and_stays_under_dictation() {
+        let conn = setup_conn();
+        let mut new = new_entry("edit");
+        new.mode = SessionMode::Rewrite;
+        new.post_processed_text = Some("much longer output".into());
+        let entry = HistoryManager::insert_entry_with_conn(&conn, new, 100, String::new()).unwrap();
+        let entry = HistoryManager::entry_with_conn(&conn, entry.id).unwrap();
+        assert!(entry.is_rewrite);
+        assert_eq!(entry.mode, SessionMode::Dictate);
+        HistoryManager::record_usage_with_conn(&conn, &entry).unwrap();
+        assert_eq!(
+            HistoryManager::get_usage_days_with_conn(&conn, None).unwrap()[0].chars,
+            4
+        );
+    }
+
+    #[test]
+    fn retry_preserves_scene_context_and_counts_only_first_recovery() {
+        let conn = setup_conn();
+        let mut new = new_entry("");
+        new.mode = SessionMode::Scene;
+        new.post_processed_text = None;
+        let row = HistoryManager::insert_entry_with_conn(&conn, new, 100, String::new()).unwrap();
+        assert_eq!(row.mode, SessionMode::Dictate);
+        assert_eq!(
+            HistoryManager::retry_context_with_conn(&conn, row.id).unwrap(),
+            (
+                SessionMode::Scene,
+                Some("fr".into()),
+                Some("example.app".into())
+            )
+        );
+        for text in ["first", "second"] {
+            HistoryManager::update_transcription_with_conn(
+                &conn,
+                row.id,
+                text.into(),
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        }
+        let usage = HistoryManager::get_usage_days_with_conn(&conn, None).unwrap();
+        assert_eq!(
+            (usage[0].mode, usage[0].sessions, usage[0].chars),
+            (SessionMode::Dictate, 1, 5)
+        );
+        conn.execute(
+            "UPDATE transcription_history SET session_mode=NULL, mode='translate', target_language=NULL,bundle_id=NULL",
+            [],
+        ).unwrap();
+        assert_eq!(
+            HistoryManager::retry_context_with_conn(&conn, row.id).unwrap(),
+            (SessionMode::Translate, None, None)
+        );
+    }
+
+    #[test]
     fn retry_overwrites_the_route() {
         let conn = setup_conn();
         let saved =
@@ -1487,6 +1659,7 @@ mod tests {
             None,
             Some(&local),
             None,
+            false,
         )
         .unwrap();
         assert_eq!(updated.transcription_text, "b");
@@ -1499,7 +1672,8 @@ mod tests {
             None,
             None,
             None,
-            None
+            None,
+            false,
         )
         .is_err());
     }

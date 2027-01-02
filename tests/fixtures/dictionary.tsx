@@ -10,6 +10,7 @@ import { useSettingsStore } from "../../src/stores/settingsStore";
 import type { AppSettings, DictionaryEntry } from "../../src/bindings";
 import "../../src/App.css";
 
+Object.assign(window, { __TAURI_OS_PLUGIN_INTERNALS__: { platform: "linux" } });
 const params = new URLSearchParams(location.search);
 await i18n.use(initReactI18next).init({
   lng: params.get("language") ?? "en",

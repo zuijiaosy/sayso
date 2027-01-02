@@ -136,6 +136,25 @@ impl std::fmt::Display for AsrError {
 
 impl std::error::Error for AsrError {}
 
+impl AsrError {
+    pub(crate) fn reason_code(&self) -> &'static str {
+        match self {
+            Self::NotConfigured(_) => "notConfigured",
+            Self::Http {
+                status: 401 | 403, ..
+            } => "unauthorized",
+            Self::Http {
+                status: 402 | 429, ..
+            } => "quota",
+            Self::Network(_)
+            | Self::Http {
+                status: 408 | 504, ..
+            } => "network",
+            _ => "other",
+        }
+    }
+}
+
 /// Build a DashScope request from settings. The ASR key falls back to the
 /// DashScope text-model key so one Model Studio key can serve both.
 pub fn dashscope_request(
@@ -385,6 +404,33 @@ pub fn join_segments(parts: &[String]) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn recognition_reason_uses_the_error_type_and_http_status() {
+        for (status, expected) in [
+            (401, "unauthorized"),
+            (403, "unauthorized"),
+            (402, "quota"),
+            (429, "quota"),
+            (504, "network"),
+            (500, "other"),
+        ] {
+            let error = anyhow::Error::new(AsrError::Http {
+                status,
+                code: None,
+                message: "unrelated".into(),
+            });
+            assert_eq!(
+                error.downcast_ref::<AsrError>().unwrap().reason_code(),
+                expected
+            );
+        }
+        assert_eq!(
+            AsrError::NotConfigured(String::new()).reason_code(),
+            "notConfigured"
+        );
+        assert_eq!(AsrError::Network(String::new()).reason_code(), "network");
+    }
 
     #[test]
     fn wav_has_header_and_16_bit_samples() {

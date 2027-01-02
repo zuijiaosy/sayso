@@ -244,9 +244,28 @@ impl Drop for StreamWorkerGuard {
     }
 }
 
+/// One engine has one owner. Batches queue here, but loading probes and
+/// streaming workers must never wait for a batch or another stream.
+#[derive(Default)]
+struct InferenceGate(Mutex<()>);
+
+impl InferenceGate {
+    fn batch(&self) -> MutexGuard<'_, ()> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    fn try_enter(&self) -> Option<MutexGuard<'_, ()>> {
+        match self.0.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TranscriptionManager {
     engine: Arc<Mutex<Option<LoadedEngine>>>,
+    inference: Arc<InferenceGate>,
     model_manager: Arc<ModelManager>,
     app_handle: AppHandle,
     current_model_id: Arc<Mutex<Option<String>>>,
@@ -283,6 +302,7 @@ impl TranscriptionManager {
     pub fn new(app_handle: &AppHandle, model_manager: Arc<ModelManager>) -> Result<Self> {
         let manager = Self {
             engine: Arc::new(Mutex::new(None)),
+            inference: Arc::default(),
             model_manager,
             app_handle: app_handle.clone(),
             current_model_id: Arc::new(Mutex::new(None)),
@@ -341,6 +361,9 @@ impl TranscriptionManager {
                         let limit_ms = limit_seconds * 1000;
 
                         if idle_ms > limit_ms {
+                            let Some(_idle) = manager_cloned.inference.try_enter() else {
+                                continue;
+                            };
                             // idle -> unload
                             if manager_cloned.is_model_loaded() {
                                 let unload_start = std::time::Instant::now();
@@ -382,6 +405,9 @@ impl TranscriptionManager {
     }
 
     pub fn is_model_loaded(&self) -> bool {
+        if self.inference.try_enter().is_none() && self.get_current_model().is_some() {
+            return true;
+        }
         // The engine may be leased out to the streaming worker (taken out of
         // the mutex). It's still loaded, just in use, so report true.
         self.lock_engine().is_some() || self.active_engine_lease.load(Ordering::Acquire) != 0
@@ -457,6 +483,13 @@ impl TranscriptionManager {
 
     /// Unloads the model immediately if the setting is enabled and the model is loaded
     pub fn maybe_unload_immediately(&self, context: &str) {
+        let Some(_idle) = self.inference.try_enter() else {
+            return;
+        };
+        self.unload_if_immediate(context);
+    }
+
+    fn unload_if_immediate(&self, context: &str) {
         let settings = get_settings(&self.app_handle);
         if settings.model_unload_timeout == ModelUnloadTimeout::Immediately
             && self.is_model_loaded()
@@ -748,6 +781,9 @@ impl TranscriptionManager {
         }
 
         let reload_pending = self.reload_model_on_next_use.load(Ordering::Acquire);
+        let Some(_idle) = self.inference.try_enter() else {
+            return;
+        };
         if !reload_pending && self.is_model_loaded() {
             return;
         }
@@ -833,6 +869,8 @@ impl TranscriptionManager {
     }
 
     fn run_stream_worker(&self, rx: mpsc::Receiver<StreamCmd>, worker_id: u64) {
+        // Never queue a stream behind a batch: stop may be waiting for this
+        // worker to finish. Fall back to serialized batch inference instead.
         let _worker = StreamWorkerGuard {
             worker_id,
             active_stream_worker: Arc::clone(&self.active_stream_worker),
@@ -849,6 +887,11 @@ impl TranscriptionManager {
             }
         }
 
+        let Some(inference) = self.inference.try_enter() else {
+            self.router.clear();
+            drain_until_finalize(rx);
+            return;
+        };
         let model_id = self.get_current_model().unwrap_or_default();
 
         // Take the engine out of the mutex so we own it during streaming,
@@ -860,12 +903,15 @@ impl TranscriptionManager {
             .compare_exchange(0, worker_id, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
+            drop(inference);
             warn!("Live preview: another worker already holds the transcription engine");
             self.router.clear();
             drain_until_finalize(rx);
             return;
         }
-        let mut engine = match self.lock_engine().take() {
+        // Release the engine mutex before any drain waits for a later stop.
+        let available = self.lock_engine().take();
+        let mut engine = match available {
             Some(e) => e,
             None => {
                 info!(
@@ -879,6 +925,7 @@ impl TranscriptionManager {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 );
+                drop(inference);
                 self.router.clear();
                 drain_until_finalize(rx);
                 return;
@@ -920,6 +967,7 @@ impl TranscriptionManager {
 
         if !supports_streaming {
             self.return_engine(engine, &model_id);
+            drop(inference);
             self.router.clear();
             drain_until_finalize(rx);
             return;
@@ -1078,6 +1126,7 @@ impl TranscriptionManager {
             // caller falls back to batch transcription. Return the engine first
             // so the fallback can immediately use it.
             self.return_engine(engine, &model_id);
+            drop(inference);
             drain_until_finalize(rx);
             return;
         }
@@ -1195,7 +1244,8 @@ impl TranscriptionManager {
             return Ok(String::new());
         }
 
-        // Check if model is loaded, if not try to load it
+        let _inference = self.inference.batch();
+        // A previous request may have unloaded immediately while we waited.
         {
             // If the model is loading, wait for it to complete.
             let mut is_loading = self.is_loading.lock().unwrap();
@@ -1203,9 +1253,16 @@ impl TranscriptionManager {
                 is_loading = self.loading_condvar.wait(is_loading).unwrap();
             }
 
-            let engine_guard = self.lock_engine();
-            if engine_guard.is_none() {
-                return Err(anyhow::anyhow!("Model is not loaded for transcription."));
+            if self.lock_engine().is_none() {
+                drop(is_loading);
+                if let Some(_loading) = self.try_start_loading() {
+                    self.load_model(&get_settings(&self.app_handle).selected_model)?;
+                } else {
+                    let mut loading = self.is_loading.lock().unwrap();
+                    while *loading {
+                        loading = self.loading_condvar.wait(loading).unwrap();
+                    }
+                }
             }
         }
 
@@ -1529,7 +1586,7 @@ impl TranscriptionManager {
             );
         }
 
-        self.maybe_unload_immediately("transcription");
+        self.unload_if_immediate("transcription");
 
         Ok(final_result)
     }
@@ -2150,6 +2207,26 @@ pub fn get_available_accelerators() -> AvailableAccelerators {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn queued_batch_waits_without_blocking_stream_or_load_probes() {
+        let gate = Arc::new(InferenceGate::default());
+        let first = gate.batch();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = gate.clone();
+        let queued = std::thread::spawn(move || {
+            assert!(worker.try_enter().is_none());
+            tx.send(()).unwrap();
+            let _second = worker.batch();
+            tx.send(()).unwrap();
+        });
+        rx.recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(gate.try_enter().is_none());
+        drop(first);
+        rx.recv().unwrap();
+        queued.join().unwrap();
+        assert!(gate.try_enter().is_some());
+    }
 
     fn languages(codes: &[&str]) -> Vec<String> {
         codes.iter().map(|code| (*code).to_string()).collect()

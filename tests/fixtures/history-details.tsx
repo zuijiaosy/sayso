@@ -20,6 +20,7 @@ mockIPC(() => ({ models: [], cost_nano: 0, complete: true }));
 
 const entry: HistoryEntry = {
   id: 1,
+  is_rewrite: false,
   file_name: "test.wav",
   timestamp: 100,
   saved: false,

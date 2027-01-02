@@ -114,6 +114,7 @@ const trace = (kind: ModelCost["kind"]) => {
 };
 const entry: HistoryEntry = {
   id: 1,
+  is_rewrite: false,
   file_name: "test.wav",
   timestamp: 1_798_778_000,
   saved: false,

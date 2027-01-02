@@ -117,7 +117,7 @@ function App() {
   useEffect(() => {
     const unlisten = listen<string>("transcription-error", (event) => {
       toast.error(t("errors.transcriptionFailedTitle"), {
-        description: event.payload,
+        description: t(`overlay.asrReason.${event.payload}`),
       });
     });
     return () => {

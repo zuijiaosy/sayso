@@ -254,6 +254,8 @@ impl ModelUnloadTimeout {
 pub enum DictationPostMode {
     /// Paste the recognized text as-is (after dictionary replacements).
     Off,
+    /// Conservative deterministic cleanup, without a text model.
+    Local,
     /// Fix homophones, sentence breaks and punctuation only.
     Fix,
     /// Also remove fillers and smooth self-corrections, without changing meaning.
@@ -553,6 +555,12 @@ pub struct AppSettings {
     pub model_unload_timeout: ModelUnloadTimeout,
     #[serde(default = "default_word_correction_threshold")]
     pub word_correction_threshold: f64,
+    #[serde(default)]
+    pub app_rules: Vec<crate::personalization::AppRule>,
+    #[serde(default)]
+    pub phrases: Vec<crate::personalization::Phrase>,
+    #[serde(default = "default_recording_limit_minutes")]
+    pub recording_limit_minutes: u32,
     #[serde(default = "default_history_limit")]
     pub history_limit: usize,
     #[serde(default = "default_recording_retention_period")]
@@ -774,6 +782,10 @@ fn default_paste_delay_after_ms() -> u64 {
 
 fn default_auto_submit() -> bool {
     false
+}
+
+fn default_recording_limit_minutes() -> u32 {
+    10
 }
 
 /// How many recordings to keep on disk. Transcribed text is never pruned, so
@@ -1137,6 +1149,13 @@ pub fn get_default_settings() -> AppSettings {
         "Press to dictate with your scene prompt.",
         default_scene,
     );
+    #[cfg(target_os = "macos")]
+    add(
+        crate::voice::BINDING_REWRITE,
+        "Rewrite selection",
+        "Rewrite selected text with spoken instructions.",
+        "fn+ctrl_left",
+    );
     add(
         "cancel",
         "Cancel",
@@ -1172,6 +1191,9 @@ pub fn get_default_settings() -> AppSettings {
         custom_words: Vec::new(),
         model_unload_timeout: ModelUnloadTimeout::default(),
         word_correction_threshold: default_word_correction_threshold(),
+        app_rules: Vec::new(),
+        phrases: Vec::new(),
+        recording_limit_minutes: default_recording_limit_minutes(),
         history_limit: default_history_limit(),
         recording_retention_period: default_recording_retention_period(),
         paste_method: PasteMethod::default(),
@@ -1263,6 +1285,42 @@ pub fn load_or_create_app_settings(app: &AppHandle) -> AppSettings {
     settings
 }
 
+fn merge_missing_bindings(settings: &mut AppSettings) -> bool {
+    let mut updated = false;
+    #[cfg(not(target_os = "macos"))]
+    if settings
+        .bindings
+        .remove(crate::voice::BINDING_REWRITE)
+        .is_some()
+    {
+        updated = true;
+    }
+    // Merge in any bindings added since this store was written. A new
+    // default that the user already uses for another binding starts
+    // unset rather than taking that shortcut over.
+    for (key, mut value) in get_default_settings().bindings {
+        if settings.bindings.contains_key(&key) {
+            continue;
+        }
+        if settings
+            .bindings
+            .values()
+            .any(|b| shortcuts_collide(&b.current_binding, &value.current_binding))
+        {
+            warn!(
+                "New binding '{key}' would reuse '{}', already in use; leaving it unset",
+                value.current_binding
+            );
+            value.current_binding = String::new();
+        }
+        debug!("Adding missing binding: {key}");
+        settings.bindings.insert(key, value);
+        updated = true;
+    }
+
+    updated
+}
+
 pub fn get_settings(app: &AppHandle) -> AppSettings {
     let store = app
         .store(crate::portable::store_path(SETTINGS_STORE_PATH))
@@ -1284,28 +1342,7 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
             updated = true;
         }
 
-        // Merge in any bindings added since this store was written. A new
-        // default that the user already uses for another binding starts
-        // unset rather than taking that shortcut over.
-        for (key, mut value) in get_default_settings().bindings {
-            if settings.bindings.contains_key(&key) {
-                continue;
-            }
-            if settings
-                .bindings
-                .values()
-                .any(|b| shortcuts_collide(&b.current_binding, &value.current_binding))
-            {
-                warn!(
-                    "New binding '{key}' would reuse '{}', already in use; leaving it unset",
-                    value.current_binding
-                );
-                value.current_binding = String::new();
-            }
-            debug!("Adding missing binding: {key}");
-            settings.bindings.insert(key, value);
-            updated = true;
-        }
+        updated |= merge_missing_bindings(&mut settings);
 
         if updated {
             store.set("settings", serde_json::to_value(&settings).unwrap());
@@ -1588,6 +1625,25 @@ mod tests {
         assert!(!shortcuts_collide("fn", ""));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rewrite_binding_migrates_once_and_respects_collisions() {
+        let mut settings = get_default_settings();
+        let id = crate::voice::BINDING_REWRITE;
+        settings.bindings.remove(id);
+        assert!(merge_missing_bindings(&mut settings));
+        assert_eq!(settings.bindings[id].current_binding, "fn+ctrl_left");
+        settings.bindings.remove(id);
+        settings
+            .bindings
+            .get_mut("transcribe")
+            .unwrap()
+            .current_binding = "ctrl_left+fn".into();
+        assert!(merge_missing_bindings(&mut settings));
+        assert!(settings.bindings[id].current_binding.is_empty());
+        assert!(!merge_missing_bindings(&mut settings));
+    }
+
     fn default_settings_json() -> serde_json::Value {
         serde_json::to_value(get_default_settings()).unwrap()
     }
@@ -1603,6 +1659,7 @@ mod tests {
             ShortcutActivation::HoldOrToggle
         );
         assert_eq!(settings.hold_threshold_ms, default_hold_threshold_ms());
+        assert_eq!(settings.recording_limit_minutes, 10);
         assert!(!settings.audio_feedback);
         assert!(settings.filler_word_removal_enabled);
         // Bindings default to empty; the load path merges the real defaults in.

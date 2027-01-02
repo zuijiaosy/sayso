@@ -11,6 +11,7 @@ import "./RecordingOverlay.css";
 import { commands, events } from "@/bindings";
 import type {
   FailedTranslation,
+  FailedRecognition,
   SessionMode,
   TranslateTarget,
 } from "@/bindings";
@@ -21,6 +22,8 @@ type OverlayState =
   | "streaming"
   | "transcribing"
   | "processing"
+  | "asr_failed"
+  | "limit_reached"
   | "translate_failed"
   | "copied_target_changed"
   | "copied_terminal";
@@ -87,6 +90,9 @@ const RecordingOverlay: React.FC = () => {
   const [targets, setTargets] = useState<TranslateTarget[]>([]);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [failure, setFailure] = useState<FailedTranslation | null>(null);
+  const [recognition, setRecognition] = useState<FailedRecognition | null>(
+    null,
+  );
   const [busy, setBusy] = useState(false);
   const smoothedRef = useRef<number[]>(Array(16).fill(0));
 
@@ -97,6 +103,7 @@ const RecordingOverlay: React.FC = () => {
 
   useEffect(() => {
     let disposed = false;
+    let revision = 0;
     const unlisteners: Array<() => void> = [];
 
     const setup = async () => {
@@ -117,6 +124,22 @@ const RecordingOverlay: React.FC = () => {
       unlisteners.push(
         await listen<OverlayState>("show-overlay", async (event) => {
           const next = event.payload;
+          const current = ++revision;
+          setRecognition(null);
+          if (next === "asr_failed") {
+            commands
+              .getVoiceSession()
+              .then((session) => {
+                if (!disposed && current === revision) {
+                  setMode(session.mode);
+                  setRecognition(session.recognition);
+                }
+              })
+              .catch(() => {
+                if (current === revision)
+                  setRecognition({ reason: "other", entry_id: null });
+              });
+          }
           if (next === "recording" || next === "streaming") {
             setCaptureReady(false);
             smoothedRef.current = Array(16).fill(0);
@@ -187,13 +210,20 @@ const RecordingOverlay: React.FC = () => {
   if (!isVisible) return null;
 
   const recording = state === "recording" || state === "streaming";
-  const working = state === "transcribing" || state === "processing";
+  const working =
+    state === "limit_reached" ||
+    state === "transcribing" ||
+    state === "processing";
   const workLabel =
-    state === "transcribing"
-      ? t("overlay.transcribing")
-      : mode === "translate"
-        ? t("overlay.translating")
-        : t("overlay.processing");
+    state === "limit_reached"
+      ? t("overlay.limitReached")
+      : state === "transcribing"
+        ? t("overlay.transcribing")
+        : mode === "rewrite"
+          ? t("overlay.rewriting")
+          : mode === "translate"
+            ? t("overlay.translating")
+            : t("overlay.processing");
 
   if (state === "copied_target_changed" || state === "copied_terminal") {
     return (
@@ -205,6 +235,58 @@ const RecordingOverlay: React.FC = () => {
               ? t("overlay.copiedTerminal")
               : t("overlay.copiedTargetChanged")}
           </span>
+        </div>
+      </div>
+    );
+  }
+
+  if (state === "asr_failed") {
+    if (!recognition) return null;
+    return (
+      <div className="vl-stage">
+        <div className="vl-failure" role="alert">
+          <div className="vl-failure-head">
+            <span className="vl-failure-title">
+              {t(
+                mode === "rewrite"
+                  ? "overlay.rewriteFailed"
+                  : "sayso.history.failed",
+              )}
+            </span>
+            <button
+              className="vl-icon-btn vl-dim"
+              style={{ marginInlineStart: "auto" }}
+              aria-label={t(busy ? "overlay.cancel" : "overlay.dismiss")}
+              onClick={() => void commands.dismissTranslationFailure()}
+            >
+              <CloseIcon />
+            </button>
+          </div>
+          <p className="vl-failure-source">
+            {t(`overlay.asrReason.${recognition.reason}`)}
+          </p>
+          {recognition.entry_id !== null && (
+            <div className="vl-failure-actions">
+              <button
+                className="vl-text-btn vl-primary"
+                disabled={busy}
+                onClick={() => {
+                  setBusy(true);
+                  void commands
+                    .retryFailedRecognition()
+                    .catch(() => setBusy(false));
+                }}
+              >
+                {t(
+                  busy
+                    ? mode === "rewrite"
+                      ? "overlay.rewriting"
+                      : "overlay.transcribing"
+                    : "overlay.retry",
+                )}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -254,10 +336,12 @@ const RecordingOverlay: React.FC = () => {
 
   return (
     <div className="vl-stage">
-      {mode === "scene" && (
+      {(mode === "scene" || mode === "rewrite") && (
         <div className="vl-translate">
           <div className="vl-translate-row vl-scene-row">
-            <span className="vl-scene-label">{t("overlay.scene")}</span>
+            <span className="vl-scene-label">
+              {t(mode === "rewrite" ? "overlay.rewrite" : "overlay.scene")}
+            </span>
           </div>
         </div>
       )}

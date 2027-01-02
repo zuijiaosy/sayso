@@ -209,6 +209,27 @@ export const SettingsPage: React.FC = () => {
                 ))}
               </SelectInput>
             </Row>
+            <Row
+              title={t("sayso.general.recordingLimit")}
+              description={t("sayso.general.recordingLimitDesc")}
+            >
+              <SelectInput
+                value={settings.recording_limit_minutes ?? 10}
+                onChange={(e) =>
+                  void updateSetting(
+                    "recording_limit_minutes",
+                    Number(e.target.value),
+                  )
+                }
+              >
+                {[5, 10, 30].map((minutes) => (
+                  <option key={minutes} value={minutes}>
+                    {t("sayso.general.minutes", { minutes })}
+                  </option>
+                ))}
+                <option value={0}>{t("sayso.general.unlimited")}</option>
+              </SelectInput>
+            </Row>
             <Row title={t("sayso.general.overlayPosition")}>
               <SelectInput
                 value={settings.overlay_position}

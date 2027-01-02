@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 
+const LIMIT_STOP_GRACE: Duration = Duration::from_millis(1500);
 const DEBOUNCE: Duration = Duration::from_millis(30);
 const RELEASE_GRACE: Duration = Duration::from_millis(50);
 /// A translate press this soon after a dictation started upgrades the session
@@ -191,6 +192,8 @@ enum Effect {
 /// Commands processed sequentially by the coordinator thread.
 enum Command {
     Input(InputEvent),
+    // Serialize retry and paste UI transitions with recording starts.
+    SessionAction(Box<dyn FnOnce(&AppHandle) + Send>),
     Cancel {
         recording_was_active: bool,
     },
@@ -256,6 +259,10 @@ struct CoordinatorState {
     session_mode: SessionMode,
     /// When and by which binding the last recording was stopped.
     last_stop: Option<(Instant, String)>,
+    recording_deadline: Option<Instant>,
+    auto_stopped_at: Option<Instant>,
+    swallowed_key: Option<String>,
+    swallowed_at: Option<(Instant, String)>,
 }
 
 impl CoordinatorState {
@@ -268,6 +275,10 @@ impl CoordinatorState {
             pending_press: None,
             session_mode: SessionMode::Dictate,
             last_stop: None,
+            recording_deadline: None,
+            auto_stopped_at: None,
+            swallowed_key: None,
+            swallowed_at: None,
         }
     }
 
@@ -284,6 +295,35 @@ impl CoordinatorState {
     }
 
     fn on_input(&mut self, input: InputEvent, now: Instant) -> Option<Effect> {
+        // A stop press just after the limit must not queue another recording,
+        // even when processing has already drained.
+        if !input.external {
+            if self.swallowed_key.as_ref() == Some(&input.binding_id) {
+                if !input.is_pressed {
+                    self.swallowed_key = None;
+                }
+                return None;
+            }
+            if input.is_pressed
+                && (self.swallowed_key.is_some()
+                    || self.swallowed_at.as_ref().is_some_and(|(at, id)| {
+                        id != &input.binding_id
+                            && now.saturating_duration_since(*at) < SIBLING_SUPPRESS
+                    }))
+            {
+                return None;
+            }
+            if input.is_pressed
+                && self
+                    .auto_stopped_at
+                    .take()
+                    .is_some_and(|at| now.saturating_duration_since(at) < LIMIT_STOP_GRACE)
+            {
+                self.swallowed_at = Some((now, input.binding_id.clone()));
+                self.swallowed_key = Some(input.binding_id);
+                return None;
+            }
+        }
         let pending_release_binding = self
             .pending_release
             .as_ref()
@@ -541,6 +581,23 @@ impl CoordinatorState {
         None
     }
 
+    // The deadline lives only on this recording. There are no detached timer
+    // messages that could arrive after a cancel or a subsequent start.
+    fn on_limit(&mut self, now: Instant) -> Option<Effect> {
+        if now < self.recording_deadline? {
+            return None;
+        }
+        let Stage::Recording(id) = &self.stage else {
+            return None;
+        };
+        let id = id.clone();
+        self.pending_release = None;
+        self.auto_stopped_at = self.is_locked().then_some(now);
+        let effect = self.begin_processing(id, "recording-limit".into(), now);
+        self.last_stop = None;
+        Some(effect)
+    }
+
     /// Overlay confirm button: stop the active recording as if its shortcut
     /// ended it. Anything else (idle, already processing) is a no-op.
     fn on_stop_active(&mut self, now: Instant) -> Option<Effect> {
@@ -569,6 +626,7 @@ impl CoordinatorState {
         match self.stage {
             Stage::Recording(_) => {
                 debug!("Key combination while the session shortcut is held: discarding recording");
+                self.recording_deadline = None;
                 self.stage = Stage::Idle;
                 self.hold = None;
                 self.pending_release = None;
@@ -594,12 +652,14 @@ impl CoordinatorState {
         if !matches!(self.stage, Stage::Processing)
             && (recording_was_active || matches!(self.stage, Stage::Recording(_)))
         {
+            self.recording_deadline = None;
             self.stage = Stage::Idle;
             self.hold = None;
         }
     }
 
     fn on_processing_finished(&mut self) -> Option<Effect> {
+        self.recording_deadline = None;
         self.stage = Stage::Idle;
         self.hold = None;
         let pending = self.pending_press.take()?;
@@ -619,6 +679,7 @@ impl CoordinatorState {
     /// whether recording actually began (microphone access can be denied).
     fn on_start_result(&mut self, binding_id: &str, started: bool) {
         if !started && matches!(&self.stage, Stage::Recording(id) if id == binding_id) {
+            self.recording_deadline = None;
             self.stage = Stage::Idle;
             self.hold = None;
         }
@@ -634,6 +695,10 @@ impl CoordinatorState {
         pressed_at: Instant,
         locked: bool,
     ) -> Effect {
+        self.recording_deadline = None;
+        self.auto_stopped_at = None;
+        self.swallowed_at = None;
+        self.swallowed_key = None;
         self.stage = Stage::Recording(binding_id.clone());
         self.hold = Some(Hold { pressed_at, locked });
         self.session_mode = mode_for_binding(&binding_id);
@@ -649,6 +714,7 @@ impl CoordinatorState {
         hotkey_string: String,
         now: Instant,
     ) -> Effect {
+        self.recording_deadline = None;
         self.stage = Stage::Processing;
         self.hold = None;
         self.last_stop = Some((now, binding_id.clone()));
@@ -681,10 +747,22 @@ impl TranscriptionCoordinator {
                 let mut state = CoordinatorState::new();
 
                 loop {
-                    let cmd = if let Some(deadline) = state.grace_deadline() {
+                    if let Some(effect) = state.on_limit(Instant::now()) {
+                        run_effect(&app, &mut state, effect);
+                        continue;
+                    }
+                    let next = state
+                        .grace_deadline()
+                        .into_iter()
+                        .chain(state.recording_deadline)
+                        .min();
+                    let cmd = if let Some(deadline) = next {
                         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                             Ok(cmd) => cmd,
                             Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if state.grace_deadline() != Some(deadline) {
+                                    continue;
+                                }
                                 if let Some(effect) = state.on_grace_expired() {
                                     run_effect(&app, &mut state, effect);
                                 }
@@ -700,6 +778,7 @@ impl TranscriptionCoordinator {
                     };
 
                     match cmd {
+                        Command::SessionAction(action) => action(&app),
                         Command::Input(input) => {
                             // Hold durations are measured edge-to-edge via the
                             // sender's stamp, so time spent blocked in a prior
@@ -825,6 +904,16 @@ impl TranscriptionCoordinator {
         }
     }
 
+    pub(crate) fn session_action(&self, action: impl FnOnce(&AppHandle) + Send + 'static) {
+        if self
+            .tx
+            .send(Command::SessionAction(Box::new(action)))
+            .is_err()
+        {
+            warn!("Transcription coordinator channel closed");
+        }
+    }
+
     pub fn notify_processing_finished(&self) {
         if self.tx.send(Command::ProcessingFinished).is_err() {
             warn!("Transcription coordinator channel closed");
@@ -840,6 +929,13 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
         } => {
             let started = start(app, &binding_id, &hotkey_string);
             state.on_start_result(&binding_id, started);
+            if started {
+                let minutes = crate::settings::get_settings(app).recording_limit_minutes;
+                if minutes != 0 {
+                    state.recording_deadline =
+                        Some(Instant::now() + Duration::from_secs(u64::from(minutes) * 60));
+                }
+            }
         }
         Effect::Stop {
             binding_id,
@@ -1052,6 +1148,103 @@ mod tests {
         starts: u32,
         stops: u32,
         stage: Stage,
+    }
+
+    #[test]
+    fn cancelled_recording_deadline_cannot_stop_a_new_session() {
+        let mut state = CoordinatorState::new();
+        let start = Instant::now();
+        let first = start + Duration::from_secs(300);
+        state.on_input(toggle_input(false), start);
+        state.recording_deadline = Some(first);
+        state.on_cancel(true);
+        assert!(state.recording_deadline.is_none());
+        state.on_input(toggle_input(false), start + Duration::from_secs(1));
+        let second = first + Duration::from_secs(1);
+        state.recording_deadline = Some(second);
+        assert!(state.on_limit(first).is_none());
+        assert!(matches!(state.stage, Stage::Recording(_)));
+        assert!(matches!(state.on_limit(second), Some(Effect::Stop { .. })));
+    }
+
+    #[test]
+    fn limit_consumes_only_first_physical_stop_even_after_drain() {
+        for drained in [true, false] {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            state.on_input(toggle_input(false), now);
+            let end = now + Duration::from_secs(300);
+            state.recording_deadline = Some(end);
+            assert!(matches!(state.on_limit(end), Some(Effect::Stop { .. })));
+            if drained {
+                assert!(state.on_processing_finished().is_none());
+            }
+            assert!(state
+                .on_input(toggle_input(false), end + Duration::from_millis(600))
+                .is_none());
+            assert!(state
+                .on_input(
+                    input(ShortcutActivation::Toggle, false),
+                    end + Duration::from_millis(700)
+                )
+                .is_none());
+            assert!(state.pending_press.is_none());
+            let next = state.on_input(toggle_input(false), end + Duration::from_millis(800));
+            assert!(matches!(
+                next.or_else(|| state.on_processing_finished()),
+                Some(Effect::Start { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn limit_swallows_the_whole_stop_chord() {
+        for binding in ["translate", "scene", "rewrite"] {
+            for released in [true, false] {
+                let mut state = CoordinatorState::new();
+                let now = Instant::now();
+                state.on_input(toggle_input(false), now);
+                let end = now + Duration::from_secs(300);
+                state.recording_deadline = Some(end);
+                state.on_limit(end);
+                state.on_processing_finished();
+                let press = end + Duration::from_millis(600);
+                assert!(state.on_input(toggle_input(false), press).is_none());
+                if released {
+                    state.on_input(input(ShortcutActivation::Toggle, false), press + DEBOUNCE);
+                }
+                let offset = if released { 100 } else { 500 };
+                assert!(state
+                    .on_input(chord(binding, true), press + Duration::from_millis(offset))
+                    .is_none());
+                assert_eq!(state.stage, Stage::Idle);
+                state.on_input(chord(binding, false), press + Duration::from_millis(550));
+                state.on_input(
+                    input(ShortcutActivation::Toggle, false),
+                    press + Duration::from_millis(600),
+                );
+                assert!(matches!(
+                    state.on_input(chord(binding, true), press + Duration::from_millis(700)),
+                    Some(Effect::Start { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn limit_hold_release_does_not_start_or_swallow_next_recording() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        state.on_input(ptt_input(true), now);
+        let end = now + Duration::from_secs(300);
+        state.recording_deadline = Some(end);
+        assert!(state.on_limit(end).is_some());
+        assert!(state.on_input(ptt_input(false), end + DEBOUNCE).is_none());
+        assert!(state.on_processing_finished().is_none());
+        assert!(matches!(
+            state.on_input(ptt_input(true), end + SIBLING_SUPPRESS),
+            Some(Effect::Start { .. })
+        ));
     }
 
     fn ptt_input(is_pressed: bool) -> InputEvent {
@@ -1874,6 +2067,25 @@ mod tests {
             Some(Effect::Stop { binding_id, .. }) => assert_eq!(binding_id, DICTATE),
             other => panic!("expected Stop for the recording binding, got {other:?}"),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fn_then_control_upgrades_only_plain_dictation() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        state.on_input(chord(DICTATE, true), now);
+        assert_eq!(
+            state.on_input(chord("rewrite", true), now + DEBOUNCE),
+            Some(Effect::SwitchMode {
+                mode: SessionMode::Rewrite
+            })
+        );
+        assert!(state
+            .on_input(chord(TRANSLATE, true), now + UPGRADE_WINDOW)
+            .is_none());
+        assert_eq!(state.session_mode, SessionMode::Rewrite);
+        assert!(is_transcribe_binding("rewrite"));
     }
 
     #[test]

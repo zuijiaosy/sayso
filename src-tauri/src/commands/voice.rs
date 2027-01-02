@@ -41,6 +41,7 @@ pub struct VoiceSessionSnapshot {
     pub mode: SessionMode,
     pub target_language: String,
     pub failure: Option<FailedTranslation>,
+    pub recognition: Option<crate::voice::FailedRecognition>,
 }
 
 #[tauri::command]
@@ -52,6 +53,7 @@ pub fn get_voice_session(app: AppHandle) -> VoiceSessionSnapshot {
         mode,
         target_language,
         failure: state.failed(),
+        recognition: state.recognition_failure(),
     }
 }
 
@@ -75,6 +77,78 @@ pub fn set_session_translate_target(
     Ok(event)
 }
 
+#[tauri::command]
+#[specta::specta]
+pub fn update_recording_limit_minutes(app: AppHandle, minutes: u32) -> Result<(), String> {
+    if !matches!(minutes, 0 | 5 | 10 | 30) {
+        return Err("Invalid recording limit".into());
+    }
+    let mut settings = get_settings(&app);
+    settings.recording_limit_minutes = minutes;
+    write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn retry_failed_recognition(app: AppHandle) {
+    use crate::actions::{complete_unless_cancelled, show_recognition_failure};
+    use crate::commands::history::{retry_recording, RetryError};
+    use crate::managers::audio::AudioRecordingManager;
+
+    app.state::<TranscriptionCoordinator>()
+        .session_action(|app| {
+            let Some((id, generation)) = app.state::<VoiceSessionState>().start_retry() else {
+                return;
+            };
+            let mut owner = PasteOwner::capture(app);
+            owner.retry_generation = Some(generation);
+            owner.selection = app.state::<VoiceSessionState>().selection();
+            let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
+            let cancel = rm.cancel_generation();
+            set_tray_state(app, TrayIconState::Transcribing);
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app.state::<VoiceSessionState>();
+                let Some(result) = complete_unless_cancelled(
+                    retry_recording(
+                        &app,
+                        id,
+                        owner.selection.as_deref(),
+                        crate::commands::history::RetryOrigin::Overlay,
+                    ),
+                    || !state.retry_active(generation) || rm.was_cancelled_since(cancel),
+                )
+                .await
+                else {
+                    return;
+                };
+                app.state::<TranscriptionCoordinator>()
+                    .session_action(move |app| {
+                        let state = app.state::<VoiceSessionState>();
+                        if !state.retry_active(generation) || rm.was_cancelled_since(cancel) {
+                            return;
+                        }
+                        match result {
+                            Ok((text, learn)) => {
+                                owner.prepare_learning(app, learn);
+                                paste_and_finish(app, text, Some(cancel), owner);
+                            }
+                            Err(RetryError::Translation(failure)) => {
+                                show_translation_failure(app, failure)
+                            }
+                            Err(RetryError::Recognition(reason)) => {
+                                show_recognition_failure(app, reason, Some(id))
+                            }
+                            Err(RetryError::Recording) => {
+                                show_recognition_failure(app, "recording", None)
+                            }
+                        }
+                    });
+            });
+        });
+}
+
 /// Retry the last failed translation and paste the result into the focused
 /// app (the overlay never takes focus, so it is still the original target).
 #[tauri::command]
@@ -89,7 +163,9 @@ pub async fn retry_failed_translation(app: AppHandle) -> Result<(), String> {
     // its overlay reset, or its target app used, by this paste.
     let owner = PasteOwner::capture(&app);
 
-    let settings = get_settings(&app);
+    let mut settings = get_settings(&app);
+    let learned = crate::learning::active_hints(&app, &settings.dictionary);
+    settings.dictionary.extend(learned);
     let target = find_translate_target(&failure.target_language)
         .ok_or_else(|| format!("Unsupported language: {}", failure.target_language))?;
     utils::show_processing_overlay(&app);
@@ -150,9 +226,13 @@ pub fn set_overlay_picker_open(app: AppHandle, open: bool) {
 #[tauri::command]
 #[specta::specta]
 pub fn dismiss_translation_failure(app: AppHandle) {
-    app.state::<VoiceSessionState>().clear_failed(None);
-    utils::hide_recording_overlay(&app);
-    set_tray_state(&app, TrayIconState::Idle);
+    app.state::<TranscriptionCoordinator>()
+        .session_action(|app| {
+            if app.state::<VoiceSessionState>().clear_failed(None) {
+                utils::hide_recording_overlay(app);
+                set_tray_state(app, TrayIconState::Idle);
+            }
+        });
 }
 
 #[tauri::command]
